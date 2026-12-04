@@ -1,0 +1,313 @@
+// Standalone Photoshop UXP script. Emit with scripts/job.py; execute via File > Scripts > Browse.
+// All writes are serialized. The job is declarative; no text-conversion action is guessed here.
+const CONFIG=__CONFIG__;
+const {app,action,constants}=require('photoshop');
+const fs=require('uxp').storage.localFileSystem;
+__HASH_IMPLEMENTATION__
+async function fileHash(path){const entry=await fs.getEntryWithUrl('file:/'+path.replace(/\\/g,'/'));return sha256Bytes(new Uint8Array(await entry.read({format:require('uxp').storage.formats.binary})));}
+const job=JSON.parse(await(await fs.getEntryWithUrl('file:/'+CONFIG.jobPath)).read());
+const runRoot=(job.runDirectory||job.outputDirectory).replace(/\\/g,'/');
+const result={schemaVersion:1,jobId:job.jobId,sourceHash:job.source.sha256,jobHash:CONFIG.jobHash,specHash:CONFIG.specHash,jobSnapshot:CONFIG.jobPath,stage:job.runStage||'assembly',status:'running',completed:[],checks:[],outputs:[],error:null};
+const px=v=>({_unit:'pixelsUnit',_value:v});
+const rgb=c=>({_obj:'RGBColor',red:c[0],grain:c[1],blue:c[2]});
+const box=b=>({left:b[0],top:b[1],right:b[2],bottom:b[3]});
+const name=e=>'['+e.id+'] '+(e.name||e.id);
+const flat=ls=>ls.flatMap(l=>[l,...(l.kind==='group'?flat(l.layers):[])]);
+const bounds=l=>{const b=l.boundsNoEffects;return [b.left,b.top,b.right,b.bottom];};
+let doc,reference;
+async function bp(d){const r=(await action.batchPlay([Object.assign({_options:{dialogOptions:'dontDisplay'}},d)],{}))[0];if(r&&r._obj==='error')throw Error(JSON.stringify(r));return r;}
+async function select(l){await bp({_obj:'select',_target:[{_ref:'layer',_id:l.id},{_ref:'document',_id:l.document.id}],makeVisible:false});}
+async function descriptor(l){return bp({_obj:'get',_target:[{_ref:'layer',_id:l.id},{_ref:'document',_id:l.document.id}]});}
+async function file(path,overwrite=false){const n=path.replace(/\\/g,'/');const at=n.lastIndexOf('/');return(await fs.getEntryWithUrl('file:/'+n.slice(0,at))).createFile(n.slice(at+1),{overwrite});}
+async function persist(){await(await file(CONFIG.resultPath,true)).write(JSON.stringify(result,null,2));}
+function find(id){const found=flat(doc.layers).filter(l=>l.name.startsWith('['+id+']'));if(found.length>1)throw Error('Duplicate stable ID: '+id);return found[0];}
+async function pathFor(e){
+ const subpaths=(e.paths||[{points:e.points,closed:e.closed!==false}]).map(s=>{
+  const sub=new app.SubPathInfo();sub.closed=s.closed!==false;
+  sub.operation=s.subtract?constants.ShapeOperation.SHAPESUBTRACT:constants.ShapeOperation.SHAPEADD;
+  sub.entireSubPath=s.points.map(v=>{const p=new app.PathPointInfo();const a=Array.isArray(v)?v:v.anchor;p.kind=v.left||v.right?constants.PointKind.SMOOTHPOINT:constants.PointKind.CORNERPOINT;p.anchor=a;p.leftDirection=v.left||a;p.rightDirection=v.right||a;return p;});return sub;
+ });
+ const pathName=e.id||'working-path';await doc.pathItems.add(pathName,subpaths);
+ const path=doc.pathItems.getByName(pathName);await path.select();return path;
+}
+async function selection(spec){
+ await doc.selection.deselect();
+ let started=false;
+ if(spec.subject){const l=find(spec.subject);if(!l)throw Error('Missing subject helper '+spec.subject);await doc.selection.load(l);started=true;}
+ if(spec.all){await doc.selection.selectAll();started=true;}
+ for(const r of spec.regions||[]){
+  const mode=!started?constants.SelectionType.REPLACE:r.mode==='subtract'?constants.SelectionType.DIMINISH:r.mode==='intersect'?constants.SelectionType.INTERSECT:constants.SelectionType.EXTEND;
+  if(r.type==='ellipse')await doc.selection.selectEllipse(box(r.box),mode,r.feather||0,true);
+  else if(r.type==='rect')await doc.selection.selectRectangle(box(r.box),mode,r.feather||0,true);
+  else await doc.selection.selectPolygon(r.points.map(p=>({x:p[0],y:p[1]})),mode,r.feather||0,true);
+  started=true;
+ }
+ if(!started)throw Error('Empty mask specification');
+ if(spec.intersectSubject){const l=find(spec.intersectSubject);if(!l)throw Error('Missing subject helper '+spec.intersectSubject);await doc.selection.load(l,constants.SelectionType.INTERSECT);}
+ if(spec.colorRange){
+  const channelName='__layout-region-'+Date.now();await doc.selection.save(channelName);
+  const channel=doc.channels.find(c=>c.name===channelName);
+  try{await bp({_obj:'select',_target:[{_ref:'channel',_enum:'channel',_value:'RGB'}]});await bp(Object.assign({colorModel:0},spec.colorRange,{_obj:'colorRange'}));if(!doc.selection.bounds)throw Error('Color range produced no pixels');await doc.selection.load(channel,constants.SelectionType.INTERSECT);if(spec.colorExpand){await doc.selection.expand(spec.colorExpand);await doc.selection.load(channel,constants.SelectionType.INTERSECT);}}
+  finally{await bp({_obj:'delete',_target:[{_ref:'channel',_name:channelName}]});await bp({_obj:'select',_target:[{_ref:'channel',_enum:'channel',_value:'RGB'}]});}
+ }
+ if(spec.invert)await doc.selection.inverse();
+ if(spec.expand)await doc.selection.expand(spec.expand);
+ if(spec.contract)await doc.selection.contract(spec.contract);
+ if(spec.feather)await doc.selection.feather(spec.feather);
+ if(!doc.selection.bounds)throw Error('Empty selection after mask operations');
+}
+async function mask(layer,spec){
+ await select(layer);await selection(spec);
+ await bp({_obj:'make',new:{_class:'channel'},at:{_ref:'channel',_enum:'channel',_value:'mask'},using:{_enum:'userMaskEnabled',_value:'revealSelection'}});
+ await doc.selection.deselect();
+ await bp({_obj:'select',_target:[{_ref:'channel',_enum:'channel',_value:'RGB'}]});
+}
+async function vectorMask(layer,spec){
+ await select(layer);
+ const b=spec.bbox;
+ const path=await pathFor({id:'crop-'+layer.id,points:spec.points||[[b[0],b[1]],[b[2],b[1]],[b[2],b[3]],[b[0],b[3]]]});
+ await bp({_obj:'make',_target:[{_ref:'path'}],at:{_ref:'path',_enum:'path',_value:'vectorMask'},using:{_ref:'path',_enum:'ordinal',_value:'targetEnum'}});
+ await path.deselect();
+}
+async function shape(e){
+ let path;
+ const using={_obj:'contentLayer',type:{_obj:'solidColorLayer',color:rgb(e.fill||e.stroke||[255,255,255])}};
+ if(e.geometry==='path')path=await pathFor(e);
+ else {const b=e.bbox;using.shape={_obj:e.geometry==='ellipse'?'ellipse':'rectangle',left:px(b[0]),top:px(b[1]),right:px(b[2]),bottom:px(b[3])};}
+ using.strokeStyle={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:!!e.stroke,fillEnabled:e.fill!==null,
+  strokeStyleLineWidth:px(e.strokeWidth||0),strokeStyleContent:{_obj:'solidColorLayer',color:rgb(e.stroke||[0,0,0])},
+  strokeStyleLineAlignment:{_enum:'strokeStyleLineAlignment',_value:'strokeStyleAlignCenter'},
+  strokeStyleLineCapType:{_enum:'strokeStyleLineCapType',_value:'strokeStyleRoundCap'},strokeStyleLineJoinType:{_enum:'strokeStyleLineJoinType',_value:'strokeStyleRoundJoin'}};
+ await bp({_obj:'make',_target:[{_ref:'contentLayer'}],using});
+ const l=doc.activeLayers[0];if(path)await path.deselect();return l;
+}
+async function place(e){
+ const asset=job.assets[e.asset];if(!asset||asset.status!=='ready')throw Error('Asset not ready: '+e.asset);
+ const entry=await fs.getEntryWithUrl('file:/'+asset.path.replace(/\\/g,'/'));
+ await bp({_obj:'placeEvent',null:{_path:fs.createSessionToken(entry),_kind:'local'},linked:false});
+ const l=doc.activeLayers[0];
+ const transform=e.transform||[1,0,0,1,0,0];
+ if(transform[1]!==0||transform[2]!==0)throw Error('Executor requires axis-aligned registration; preflight other transforms separately');
+ let tr=(await descriptor(l)).smartObjectMore.transform;
+ await l.scale(100*asset.width*transform[0]/(tr[2]-tr[0]),100*asset.height*transform[3]/(tr[5]-tr[1]),constants.AnchorPosition.TOPLEFT);
+ tr=(await descriptor(l)).smartObjectMore.transform;
+ await l.translate(transform[4]-tr[0],transform[5]-tr[1]);
+ result.checks.push({id:e.id,check:'embedded-full-resolution-before-scaling',source:[asset.width,asset.height],descriptor:(await descriptor(l)).smartObjectMore});
+ return l;
+}
+async function textLayer(e){
+ const color=new app.SolidColor();color.rgb.red=e.color[0];color.rgb.green=e.color[1];color.rgb.blue=e.color[2];
+ const font=app.fonts.find(f=>f.postScriptName===e.font);
+ if(!font)throw Error('Font unavailable: '+e.font+'; select and record a substitute');
+ const l=await doc.createTextLayer({contents:e.text.replace(/\n/g,'\r'),fontName:e.font,fontSize:e.fontSize||40,textColor:color,name:name(e)});
+ if(e.leading)l.textItem.characterStyle.leading=e.leading;
+ await fitText(l,e.bbox);
+ if(e.outline)await bp({_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:l.id}],to:{_obj:'layerEffects',scale:{_unit:'percentUnit',_value:100},frameFX:{_obj:'frameFX',enabled:true,present:true,showInDialog:true,style:{_enum:'frameStyle',_value:'outsetFrame'},paintType:{_enum:'frameFill',_value:'solidColor'},mode:{_enum:'blendMode',_value:'normal'},opacity:{_unit:'percentUnit',_value:100},size:px(e.outline.width),color:rgb(e.outline.color)}}});
+ return l;
+}
+async function fitText(layer,target){
+ await select(layer);
+ let b=bounds(layer);
+ await layer.scale(100*(target[2]-target[0])/(b[2]-b[0]),100*(target[3]-target[1])/(b[3]-b[1]),constants.AnchorPosition.TOPLEFT);
+ b=bounds(layer);await layer.translate(target[0]-b[0],target[1]-b[1]);
+}
+async function exportPng(path){const f=await file(path);await doc.saveAs.png(f,{compression:6},true);result.outputs.push({path:f.nativePath,role:path.includes('/assets/')?'asset':'preview'});return f;}
+async function isolated(layer,path){
+ const all=flat(doc.layers),states=all.map(l=>[l,l.visible]),clips=[];
+ try{for(const [l]of states)l.visible=false;let l=layer;while(l){l.visible=true;if(l.isClippingMask){clips.push(l);l.isClippingMask=false;}l=l.parent;}if(layer.kind==='group')for(const c of flat(layer.layers))c.visible=true;await exportPng(path);}
+ finally{for(const l of clips)l.isClippingMask=true;for(const [l,v]of states)l.visible=v;}
+}
+function removePartialTree(layer){
+ if(layer.kind==='group')for(const child of [...layer.layers])removePartialTree(child);
+ layer.allLocked=false;layer.delete();
+}
+async function build(e,parent){
+ let layer=find(e.id);
+ if(layer){
+  if(layer.kind!==e.kind&&!(e.children&&layer.kind==='group'))throw Error('Wrong live layer type for '+e.id+': '+layer.kind);
+  if((layer.parent?layer.parent.id:null)!==(parent?parent.id:null)){
+   if(layer.isClippingMask)layer.isClippingMask=false;
+   if(parent)await layer.move(parent,constants.ElementPlacement.PLACEINSIDE);else await layer.move(reference,constants.ElementPlacement.PLACEBEFORE);
+   result.checks.push({check:'repaired-parent',id:e.id});
+  }
+  if(e.clipTo&&!e.children)await setClip(layer,e.clipTo);
+  result.completed.push({id:e.id,status:'reconciled',layerId:layer.id});
+  if(!e.children||layer.kind==='smartObject'){if(e.export)await isolated(layer,runRoot+'/'+e.export);return layer;}
+ }else{
+  const abandoned=flat(doc.layers).filter(l=>l.name==='[pending:'+e.id+']');for(const partial of abandoned){
+   const removed=flat([partial]).map(l=>l.id);removePartialTree(partial);
+   if(flat(doc.layers).some(l=>removed.includes(l.id)))throw Error('Pending subtree cleanup failed: '+e.id);
+  }
+  if(e.children||e.kind==='group')layer=await doc.createLayerGroup({name:name(e)});
+  else if(e.kind==='text')layer=await textLayer(e);
+  else if(e.kind==='solidColor')layer=await shape(e);
+  else if(e.asset)layer=await place(e);
+  else{
+   await select(reference);
+   if(e.crop){
+    const working=await reference.duplicate();working.allLocked=false;working.visible=true;await select(working);
+    try{await doc.selection.selectRectangle(box(e.crop));await bp({_obj:'copyToLayer'});layer=doc.activeLayers[0];layer.allLocked=false;}
+    finally{await doc.selection.deselect();working.delete();}
+   }
+   else{layer=await reference.duplicate();layer.allLocked=false;layer.visible=true;}
+   await select(layer);
+   if(e.kind==='smartObject'){await bp({_obj:'newPlacedLayer'});layer=doc.activeLayers[0];}
+  }
+  layer.name='[pending:'+e.id+']';if(layer.isClippingMask)layer.isClippingMask=false;
+  if(parent)await layer.move(parent,constants.ElementPlacement.PLACEINSIDE);else{await layer.move(reference,constants.ElementPlacement.PLACEBEFORE);layer.bringToFront();}
+  if(layer.isClippingMask)layer.isClippingMask=false;
+  if(e.clipTo&&!e.children)await setClip(layer,e.clipTo);
+  if(e.mask)await mask(layer,e.mask);
+  if(e.vectorMask)await vectorMask(layer,e.vectorMask);
+  if(e.autoSubject){
+   await select(layer);await bp({_obj:'autoCutout',sampleAllLayers:false});
+   if(e.subjectBox)await doc.selection.selectRectangle(box(e.subjectBox),constants.SelectionType.INTERSECT);
+   if(!doc.selection.bounds)throw Error('Subject selection empty');
+   await bp({_obj:'make',new:{_class:'channel'},at:{_ref:'channel',_enum:'channel',_value:'mask'},using:{_enum:'userMaskEnabled',_value:'revealSelection'}});
+   await doc.selection.deselect();await bp({_obj:'select',_target:[{_ref:'channel',_enum:'channel',_value:'RGB'}]});
+   await select(layer);await bp({_obj:'newPlacedLayer'});layer=doc.activeLayers[0];layer.name='[pending:'+e.id+']';
+  }
+  if(e.opacity!==undefined)layer.opacity=e.opacity;
+  if(e.visible===false)layer.visible=false;
+ }
+ if(e.children){
+  for(const child of e.children)await build(child,layer);
+  if(e.kind==='smartObject'){await select(layer);await bp({_obj:'newPlacedLayer'});layer=doc.activeLayers[0];}
+  if(e.outerMask)await mask(layer,e.outerMask);
+  if(e.clipTo)await setClip(layer,e.clipTo);
+ }
+ if(e.export)await isolated(layer,runRoot+'/'+e.export);
+ layer.name=name(e);
+ result.completed.push({id:e.id,status:'built',layerId:layer.id});await persist();return layer;
+}
+async function setClip(layer,baseId){
+ if(layer.kind==='group')throw Error('Photoshop cannot clip a group to a lower layer; use vectorMask on the group');
+ const base=find(baseId);if(!base)throw Error('Missing clipping base '+baseId);
+ const siblings=layer.parent?layer.parent.layers:doc.layers;
+ const ownIndex=siblings.findIndex(l=>l.id===layer.id),baseIndex=siblings.findIndex(l=>l.id===base.id);
+ if(ownIndex+1!==baseIndex)await layer.move(base,constants.ElementPlacement.PLACEBEFORE);
+ await select(layer);if(!layer.isClippingMask)layer.isClippingMask=true;
+}
+async function inspect(){
+ const out=[];
+ for(const l of flat(doc.layers)){
+  const d=await descriptor(l);const x={id:l.id,name:l.name,kind:l.kind,visible:l.visible,locked:l.allLocked,clipped:l.isClippingMask,parent:l.parent?l.parent.id:null,bounds:bounds(l),hasMask:!!d.hasUserMask,hasVectorMask:!!d.hasVectorMask};
+  if(l.kind==='text')x.text=l.textItem.contents;
+  if(l.kind==='smartObject'){x.smartObject=d.smartObject;x.smartObjectMore=d.smartObjectMore;}
+  out.push(x);
+ }return out;
+}
+async function verifyEdits(){
+ const texts=flat(doc.layers).filter(l=>l.kind==='text');
+ const specs=items=>items.flatMap(e=>[e,...(e.children?specs(e.children):[])]);
+ for(const l of texts){const e=specs(job.elements).find(e=>l.name.startsWith('['+e.id+']'));if(!e)continue;const original=l.textItem.contents;try{l.textItem.contents='EDIT VERIFIED';if(l.textItem.contents!=='EDIT VERIFIED')throw Error('Native text edit failed');}finally{l.textItem.contents=original;await fitText(l,e.bbox);}}
+ result.checks.push({check:'actual-native-text-edit-restore',count:texts.length});
+ const shapeLayer=flat(doc.layers).find(l=>l.kind==='solidColor');
+ if(shapeLayer){await select(shapeLayer);await shapeLayer.translate(1,0);await shapeLayer.translate(-1,0);result.checks.push({check:'actual-shape-edit-restore',id:shapeLayer.id});}
+ if(job.qa&&job.qa.editSmartObject){
+  const l=find(job.qa.editSmartObject);if(!l||l.kind!=='smartObject')throw Error('Missing editable smart object');
+  // A temporary duplicate protects external raster masks from destructive scale round-trips.
+  const scaleCopy=await l.duplicate();scaleCopy.name='__skill-qa-scale';
+  try{const before=await descriptor(scaleCopy);await select(scaleCopy);await scaleCopy.scale(50,50,constants.AnchorPosition.TOPLEFT);
+   const small=(await descriptor(scaleCopy)).smartObjectMore.transform,original=before.smartObjectMore.transform;
+   await scaleCopy.scale(100*(original[2]-original[0])/(small[2]-small[0]),100*(original[5]-original[1])/(small[5]-small[1]),constants.AnchorPosition.TOPLEFT);
+   const restored=(await descriptor(scaleCopy)).smartObjectMore.transform;await scaleCopy.translate(original[0]-restored[0],original[1]-restored[1]);
+   const after=await descriptor(scaleCopy);
+   if(JSON.stringify(before.smartObjectMore.size)!==JSON.stringify(after.smartObjectMore.size)||before.smartObjectMore.transform.some((v,i)=>Math.abs(v-after.smartObjectMore.transform[i])>.01))throw Error('Smart object source/transform changed after scale restore');
+   result.checks.push({check:'smart-object-downscale-restore-source',id:l.id,temporaryCopy:true,before:before.smartObjectMore,after:after.smartObjectMore});
+  }finally{scaleCopy.delete();await select(l);}
+  const markerName='__skill-qa-'+job.jobId+'-'+Date.now();let inner,created=false;
+  try{
+   await select(l);await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;
+   const marker=await inner.createTextLayer({contents:'TEST',fontName:'Arial-BoldMT',fontSize:20});marker.name=markerName;created=true;
+   await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);inner=null;
+   await exportPng(runRoot+'/qa/smart-object-edited.png');
+   await select(l);await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;
+   if(!flat(inner.layers).find(x=>x.name===markerName))throw Error('Smart object content edit not persisted');
+  }finally{
+   if(created){
+    if(!inner||!app.documents.some(d=>d.id===inner.id)){await select(l);await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;}
+    const marks=flat(inner.layers).filter(x=>x.name===markerName);for(const mark of marks)mark.delete();
+    await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);
+    await bp({_obj:'select',_target:[{_ref:'document',_id:doc.id}]});
+   }
+  }
+  result.checks.push({check:'actual-smart-object-content-edit-save-reopen-restore',id:l.id});
+ }
+}
+async function assertFinalState(){
+ const visit=(elements,parent)=>{for(const e of elements){const l=find(e.id);if(!l||l.kind!==e.kind)throw Error('Final type/missing layer: '+e.id);if((l.parent?l.parent.id:null)!==(parent?parent.id:null))throw Error('Final parent mismatch: '+e.id);if(!!e.clipTo!==l.isClippingMask)throw Error('Final clipping mismatch: '+e.id);if(e.kind==='text'){if(l.textItem.contents!==e.text.replace(/\n/g,'\r'))throw Error('Final text mismatch: '+e.id);const b=bounds(l);if(b.some((v,i)=>Math.abs(v-e.bbox[i])>4))throw Error('Final text bounds mismatch: '+e.id+' '+b);}if(e.children&&e.kind==='group')visit(e.children,l);}};
+ visit(job.elements,null);
+ for(const e of (function flatten(es){return es.flatMap(e=>[e,...(e.kind==='group'?flatten(e.children||[]):[])]);})(job.elements)){const d=await descriptor(find(e.id));if(e.vectorMask&&!d.hasVectorMask)throw Error('Missing native vector mask: '+e.id);if(e.outerMask&&!d.hasUserMask)throw Error('Missing outside replacement mask: '+e.id);}
+ const exports=(function walk(es){return es.flatMap(e=>[...(e.export?[runRoot+'/'+e.export]:[]),...walk(e.children||[])]);})(job.elements);
+ for(const path of exports)if(!result.outputs.some(o=>o.path.replace(/\\/g,'/')===path))throw Error('Missing declared exported asset: '+path);
+ if(reference.visible||!reference.allLocked)throw Error('Original reference must be hidden and locked');
+ if(flat(doc.layers).some(l=>l.name.startsWith('[pending:')||l.name.startsWith('__skill-qa-')))throw Error('Unfinished/test layers remain');
+ result.checks.push({check:'final-types-parents-clipping-text-geometry-reference',status:'passed'});
+}
+async function verifyReplacements(){
+ const ids=job.qa&&job.qa.replaceSmartObjects||[],changed=[];let inner;
+ if(!ids.length)return;
+ const marker='__skill-qa-replacement';
+ try{
+  for(const id of ids){const layer=find(id);if(!layer||!(await descriptor(layer)).hasUserMask)throw Error('Replacement proof requires an external mask: '+id);
+   await select(layer);await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;
+   const states=flat(inner.layers).map(l=>[l.name,l.visible]);changed.push({id,states});
+   for(const l of flat(inner.layers))l.visible=false;await inner.selection.deselect();
+   await bp({_obj:'make',_target:[{_ref:'contentLayer'}],using:{_obj:'contentLayer',type:{_obj:'solidColorLayer',color:rgb([22,139,181])}}});const fill=inner.activeLayers[0];fill.name=marker;if(fill.isClippingMask)fill.isClippingMask=false;fill.bringToFront();let ancestor=fill;while(ancestor){ancestor.visible=true;ancestor=ancestor.parent;}
+   const sample=await inner.sampleColor({x:Math.floor(inner.width/2),y:Math.floor(inner.height/2)});if([sample.rgb.red-22,sample.rgb.green-139,sample.rgb.blue-181].some(v=>Math.abs(v)>2))throw Error('Replacement content is not visible inside PSB: '+id);
+   await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);inner=null;
+  }
+  for(const point of job.qa.replacementProbePoints||[]){const color=await doc.sampleColor({x:point[0],y:point[1]});if([color.rgb.red-22,color.rgb.green-139,color.rgb.blue-181].some(v=>Math.abs(v)>2))throw Error('Replacement not visible at parent proof point '+point);}
+  await exportPng(runRoot+'/qa/replaced-cushions.png');
+ }finally{
+  if(inner){await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);inner=null;}
+  for(const entry of changed){await select(find(entry.id));await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;
+   for(const l of flat(inner.layers))if(l.name===marker)l.delete();
+   for(const [name,visible]of entry.states){const l=flat(inner.layers).find(l=>l.name===name);if(!l)throw Error('Replacement cleanup missing original layer');l.visible=visible;}
+   await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);inner=null;
+  }
+ }
+ result.checks.push({check:'actual-whole-content-replacement-restore',ids,externalMasks:true});
+}
+try{
+ if(job.schemaVersion!==1)throw Error('Unsupported job schema');
+ if(!CONFIG.jobHash||await fileHash(CONFIG.jobPath)!==CONFIG.jobHash)throw Error('Frozen job changed before execution');
+ const inputs=[job.source,...Object.values(job.assets).filter(a=>a.status==='ready')];
+ if(job.resumePsd)inputs.push({path:job.resumePsd,sha256:job.resumeHash});
+ for(const input of inputs)if(await fileHash(input.path)!==input.sha256)throw Error('Input/source/resume hash changed before execution: '+input.path);
+ for(const artifact of job.resumeArtifacts||[]){if(await fileHash(artifact.path)!==artifact.sha256)throw Error('Copied resume asset changed');result.outputs.push(artifact);}
+ result.checks.push({check:'execution-time-input-hashes',count:inputs.length});
+ const root=runRoot;
+ if(job.resumePsd){const openIds=app.documents.map(d=>d.id);const checkpoint=await app.open(await fs.getEntryWithUrl('file:/'+job.resumePsd.replace(/\\/g,'/')));if(openIds.includes(checkpoint.id)&&!checkpoint.saved)throw Error('Resume document has unsaved user edits; save a separate checkpoint and re-verify it');doc=await checkpoint.duplicate('Resume-'+job.jobId.slice(0,8));if(!openIds.includes(checkpoint.id))await checkpoint.close(constants.SaveOptions.DONOTSAVECHANGES);reference=find('reference.original');if(!reference)throw Error('Resume PSD missing stable reference');}
+ else{
+  const openIds=app.documents.map(d=>d.id);
+  const source=await app.open(await fs.getEntryWithUrl('file:/'+job.source.path.replace(/\\/g,'/')));
+  doc=await source.duplicate('Editable-'+job.jobId.slice(0,8));
+  if(!openIds.includes(source.id))await source.close(constants.SaveOptions.DONOTSAVECHANGES);
+  const background=doc.layers[doc.layers.length-1];reference=await background.duplicate();reference.allLocked=false;background.delete();
+  reference.name='[reference.original] 原图参考';reference.visible=false;reference.allLocked=true;
+ }
+ if(doc.width!==job.canvas.width||doc.height!==job.canvas.height)throw Error('Canvas mismatch');
+ await bp({_obj:'select',_target:[{_ref:'document',_id:doc.id}]});
+ if(job.runStage==='inspect'){result.layers=await inspect();const inspection=await file(root+'/qa/inspection.json');await inspection.write(JSON.stringify(result.layers,null,2));result.outputs.push({path:inspection.nativePath,role:'inspection'});await doc.close(constants.SaveOptions.DONOTSAVECHANGES);doc=null;}
+ else{
+  for(const e of job.elements)await build(e,null);
+  await exportPng(root+'/previews/assembled.png');
+  await verifyEdits();
+  await verifyReplacements();
+  const psd=await file(job.psdOutput||root+'/editable.psd');
+  await doc.saveAs.psd(psd,{embedColorProfile:true,maximizeCompatibility:true});result.outputs.push({path:psd.nativePath,role:'psd'});
+  await doc.close(constants.SaveOptions.DONOTSAVECHANGES);doc=await app.open(psd);reference=find('reference.original');
+  result.layers=await inspect();await assertFinalState();result.checks.push('save-close-reopen-layer-state');
+  await exportPng(root+'/previews/composite.png');
+  for(const q of job.qa&&job.qa.views||[]){
+   const changed=[];try{for(const id of q.hide){const l=find(id);if(!l)throw Error('QA hide target missing '+id);changed.push([l,l.visible]);l.visible=false;}await exportPng(root+'/qa/'+q.name+'.png');}
+   finally{for(const [l,v]of changed)l.visible=v;}
+  }
+  await doc.save();
+ }
+ result.status='complete';
+}catch(e){result.status='failed';result.error=String(e);result.stack=e.stack;
+ try{if(doc){const f=await file(job.outputDirectory.replace(/\\/g,'/')+'/stages/recovery-'+Date.now()+'.psd');await doc.saveAs.psd(f,{embedColorProfile:true,maximizeCompatibility:true});result.outputs.push({path:f.nativePath,role:'recovery'});result.layers=await inspect();}}catch(saveError){result.recoveryError=String(saveError);}
+}finally{try{for(const output of result.outputs)output.sha256=await fileHash(output.path);}catch(error){result.status='failed';result.error=(result.error||'')+' Output verification failed: '+String(error);}await persist();}
