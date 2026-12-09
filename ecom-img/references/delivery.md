@@ -6,19 +6,20 @@
 
 - ImageGen 直接生成图片和来源清单：`./output/gpt-images-2-direct`
 - Seedream 直接生成图片和调用记录：`./output/seedream5-pro-direct`
-- 验收驳回：当前工具直接生成目录下的 `驳回/`，ImageGen 为 `./output/gpt-images-2-direct/驳回`；文件名为 `原文件名-驳回-r{n}.png`，同名 `.json` 记录验收结论
+- AGY 自带生图直接生成图片和来源清单：`./output/agy-imagegen-direct`
+- 验收驳回：当前工具直接生成目录下的 `驳回/`，ImageGen 为 `./output/gpt-images-2-direct/驳回`，AGY 自带生图为 `./output/agy-imagegen-direct/驳回`；文件名为 `原文件名-驳回-r{n}.<实际扩展名>`（ImageGen/Seedream 为 `.png`，AGY 自带生图按源格式保留 `.jpg` 或 `.png`），同名 `.json` 记录验收结论
 - 技术失败隔离位置：按当前工具适配器或工具自身 skill 执行
 - 生成结果必须保存到上述当前工具的直接生成目录，不得只留在工具全局默认目录或临时目录
 - 在 Windows 中文目录中处理图片或表格时，使用 Unicode 安全的绝对路径和文件 API；不要通过会丢失编码的管道或通配符把中文文件名传给脚本。出现 `????` 路径时，先修复读取方式再继续
 
 **命名**
 
-- 直接生成图：`序号_产品名_图类型_direct01.png`、`序号_产品名_图类型_direct02.png`、`序号_产品名_图类型_direct03.png`；序号使用两位数字补零并置于文件名最前面，以便按文件名排序。
-- 示例：`02_YY006_场景图_direct01.png`
+- 直接生成图：`序号_产品名_图类型_direct01.<ext>`、`序号_产品名_图类型_direct02.<ext>`、`序号_产品名_图类型_direct03.<ext>`（ImageGen/Seedream 为 `.png`，AGY 自带生图保留源文件实际扩展名 `.jpg` 或 `.png`）；序号使用两位数字补零并置于文件名最前面，以便按文件名排序。
+- 示例：`02_YY006_场景图_direct01.png`（AGY 自带生图输出 JPEG 时为 `02_YY006_场景图_direct01.jpg`）
 
 ## 直接保存规则
 
-- `direct01`、`direct02`、`direct03` 生成成功后分别直接保存并标记 `SAVED`，验收通过（`PASSED`）的版本全部作为交付结果保留，并保留当前生图工具的原生尺寸。
+- `direct01`、`direct02`、`direct03` 生成成功后分别直接保存并标记 `SAVED`，验收通过（`PASSED`）的版本全部作为交付结果保留，并保留当前生图工具的原生尺寸与真实文件格式（不强改扩展名、不做二次转码）。
 - 不创建 `./output/final`，不生成 `_v01`，不挑选 FINAL，不做生成后缩放、局部修改、文字覆盖或本地修图；验收、驳回重生与技术失败处理按 [生成模块](generation-workflow.md)。
 
 ## 完成报告
