@@ -19,8 +19,8 @@ description: 依据需求表和产品实拍，为 Amazon、TEMU 或乐天（Raku
 - 本任务由 Agent 管理的工具产物与过程文件，包括临时脚本、提示词、任务包、取色记录、日志及中间素材，统一保存到任务根目录的 `./output/` 下，不直接写入项目根目录；`DESIGN.md` 与 `2560px拍摄图` 内的既定元数据、缓存沿用原有固定位置。
 - 反推专用参考图及其内部记录只供主 Agent 规划，不传给任何 Subagent 或生图工具。
 - 用户明确更新平台或视觉字段时，只更新该字段的有效任务基准，其他字段沿用；不覆盖平台强制要求、原图边界或未解决的品牌硬约束，不改写既有 DESIGN。
-- 每个图号生成 direct01、direct02、direct03 三版：主 Agent 规划并冻结任务包，每版由一个全新 `product_image_creator` 执行。
-- 生成后不查看结果、不挑选 FINAL、不因内容返修或修图，只做非视觉的文件、唯一来源和哈希确认；结果未知时不重新 POST，下载恢复不重新生成。
+- 每个图号生成 direct01、direct02、direct03 三版：主 Agent 规划并冻结任务包，每版由一个全新 `product_image_creator`（或当前工具适配器指定的独立生图 Subagent）执行。
+- 生成后由独立验收 Subagent `product_image_reviewer` 按透视、形状与完整、尺寸、结构四项看图；未通过的移到 `驳回/` 并调整提示词重生，每个 direct 最多重生 2 次。主 Agent 和生成 Subagent 不看图，不挑选 FINAL，不做生成后修图；结果未知时不重新 POST，下载恢复不重新生成。
 
 ## 按需读取
 
@@ -35,7 +35,7 @@ description: 依据需求表和产品实拍，为 Amazon、TEMU 或乐天（Raku
 | 编写完整提示词 | [提示词模板](references/prompt-template.md) |
 | 人物、真实尺寸、场景摄影、载体、坐垫或海绵 | [产品与场景规则](references/product-rules.md)，只读适用章节 |
 | 用户／需求表支持定制，或尺寸为连续区间 | [定制规则](references/custom-product.md) |
-| 预检、派发、技术恢复、非视觉文件确认及终态 | [生成流程](references/generation-workflow.md)及当前工具适配器 |
+| 预检、派发、验收与驳回重生、技术恢复、文件确认及终态 | [生成流程](references/generation-workflow.md)及当前工具适配器 |
 | 保存路径、命名与交付报告 | [交付](references/delivery.md) |
 
 ## 生成门禁与工具
@@ -44,6 +44,6 @@ description: 依据需求表和产品实拍，为 Amazon、TEMU 或乐天（Raku
 
 每个图号首次派发前，预写完整的 direct01、direct02、direct03 任务包并按生成模块预检；未通过的 direct 不得派发。
 
-用户指定工具时使用该工具：有对应适配器时读取适配器，否则读取该工具自身 Skill；未指定时使用 `$imagegen` 与 [ImageGen 适配器](references/imagegen.md)。`豆包`、`豆包生图`、`Seedream`、`Seedream 5.0 Pro`、`seedream5.0pro` 均使用 [Seedream 适配器](references/seedream.md)及 `scripts/seedream5_pro.py`，不得转交其他生图工具。任务内不更换工具。
+用户指定工具时使用该工具：有对应适配器时读取适配器，否则读取该工具自身 Skill；未指定时在 Codex 中使用 `$imagegen` 与 [ImageGen 适配器](references/imagegen.md)，在 Antigravity 中使用内置 `image-generator` 与 [AGY 生图适配器](references/agy-imagegen.md)。`AGY`、`AGY生图`、`Antigravity`、`Nano Banana` 使用 [AGY 生图适配器](references/agy-imagegen.md)；`豆包`、`豆包生图`、`Seedream`、`Seedream 5.0 Pro`、`seedream5.0pro` 均使用 [Seedream 适配器](references/seedream.md)及 `scripts/seedream5_pro.py`，不得转交其他生图工具。任务内不更换工具。
 
-仅规划时交付方案与待补项；生成／恢复按生成模块区分完整交付、部分交付、最终技术失败与结果待核实，不将“处理完”说成“全部成功”。
+仅规划时交付方案与待补项；生成／恢复按生成模块区分完整交付、部分交付、验收未通过、最终技术失败与结果待核实，不将“处理完”说成“全部成功”。

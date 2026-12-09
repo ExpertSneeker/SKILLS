@@ -23,6 +23,7 @@
 - 主 Agent 按返回结果逐张串行执行固定顺序：`源文件检查 -> 主 Agent 串行复制 -> 目标文件检查与记录 -> 标记 direct 终态 -> 按生成模块处理 Subagent 生命周期`。源文件检查只核对明确路径、可读取性、尺寸、源 SHA256 和调用记录的唯一归属；通过后复制到 `./output/gpt-images-2-direct`，再核对目标文件可读取性、尺寸、目标 SHA256 及源/目标哈希一致性，记录复制时间、提示词编号和保存确认结果。全部通过才标记 `SAVED`；失败时按生成模块判断恢复或技术失败，完成记录后按同一生命周期规则处理，有关闭接口才关闭，没有则以执行结束为准。
 - 主 Agent 是 `./output/gpt-images-2-direct/_imagegen_manifest.jsonl` 共享清单的唯一写入者；每张有效 direct 的目标检查通过后逐行串行写入，生成 Subagent 不得写入。
 - 技术失败文件如已复制，移入 `./output/temp/rejected-imagegen` 或在清单中标记为 `TECHNICAL_REJECT`，不得作为有效 direct 保存。
+- 验收驳回的图按生成模块移入 `./output/gpt-images-2-direct/驳回/`；主 Agent 在共享清单中追加一行，标记该 direct 为 `QA_REJECTED` 并记录驳回文件路径。重生结果通过文件检查后照常追加有效行。
 
 ## 中断恢复
 
