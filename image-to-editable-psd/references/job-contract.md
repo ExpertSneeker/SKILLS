@@ -7,29 +7,55 @@
 | kind/来源 | 必填或常用字段 | 结果 |
 |---|---|---|
 | group | children | 原生组 |
-| text | text,font,fontSize,color,bbox；可选 leading,outline | 原生文字；bbox 为目标可见字形边界 |
+| text | text,font,fontSize,color,bbox；可选 align/justification,fitMode,leading,tracking,outline,dropShadow | 原生文字；默认 `fitMode="proportional"` 等比缩放并按 `align` 对齐到 `bbox`（`fitMode="stretch"` 保留双轴拉伸） |
 | solidColor | geometry=ellipse/rectangle,bbox,fill,stroke,strokeWidth | 原生形状；fill=null 不填充 |
 | solidColor path | geometry=path,paths | 各子路径 points、closed；点为 [x,y] 或 {anchor,left,right} |
-| smartObject + asset | asset,transform | 完整原素材嵌入后配准 |
+| smartObject + asset | asset,transform | 完整原素材嵌入后配准（`pixel` 不可配 `asset`） |
 | smartObject + crop | crop=[l,t,r,b] | 原图区域复制并独立嵌入 |
 | smartObject 无来源字段 | mask | 复制隐藏原图、保留 RGB，蒙版限定可见区 |
-| smartObject + children | children | 组装后封装为嵌入式 PSB |
+| smartObject/pixel + `nativeOp:"contentAwareFill"` | fillMask；可选 sourceElement,colorAdaptation,mask | 复制源层并在 `fillMask` 内执行 Photoshop 原生内容识别填充 |
+| smartObject/pixel + `nativeOp:"sourcePatch"` | crop,offset=[dx,dy]；可选 sourceElement,mask | 从源层复制 `crop` 区域、平移 `offset` 并用 `mask` 融合 |
+| smartObject + children | children | 组装后封装为嵌入式 PSB；`opacity`/`visible` 在封装后应用 |
 
-`clipTo` 引用已经建好的同父组原生形状底层，仅用于普通图层，不能用于组。场景组使用 `vectorMask: {bbox:[l,t,r,b]}` 或闭合 `points`，形成可直接编辑的原生矢量蒙版。不要使新对象从当前活动层意外继承裁切或父组。
+`clipTo` 引用已经建好的同父组原生形状底层，仅用于普通图层，不能用于组。场景组使用 `vectorMask: {bbox:[l,t,r,b]}` 或闭合 `points`，形成可直接编辑的原生矢量蒙版。依赖检查按作用域校验：主 PSD 图层不能引用已封装进其他复合 SO 内部 PSB 的子图层。
 
 复合智能对象可设置 `outerMask`，语法同 `mask`，在封装 PSB 后加到外部 SO 上。替换内容仍受商品轮廓限制；只在 PSB 内部加蒙版不能保证整层替换时的边界。
 
-蒙版 `mask`：`subject` 先载入辅助层透明度；`all` 选全图；`regions` 按顺序使用 `type=polygon/rect/ellipse`（points/box），mode 为 add/subtract/intersect。随后可用 `intersectSubject`、`colorRange`（Photoshop 原生描述符，只允许登记区域中的颜色过滤）、`colorExpand`、`invert`、`expand`、`contract`、`feather`。初始区域不能用 subtract 表示从空选区做差。
+蒙版 `mask`（以及 `outerMask`、`fillMask`）：`subject` 先载入辅助层透明度；`all` 选全图；`regions` 按顺序使用 `type=polygon/rect/ellipse`（points/box），mode 为 add/subtract/intersect。随后可用 `intersectSubject`、`colorRange`（Photoshop 原生描述符，只允许登记区域中的颜色过滤）、`colorExpand`、`invert`、`expand`、`contract`、`feather`。初始区域不能用 subtract/intersect 表示从空选区做差。
 
-`autoSubject=true` 调用 Photoshop 主体选择并将蒙版封入 SO；可用 `subjectBox` 限制范围。必须视觉检查选中的是目标商品。
+`autoSubject=true` 调用 Photoshop 主体选择并将蒙版应用到图层；`kind="smartObject"` 时只封装一次嵌入式 SO（不双重套娃），`kind="pixel"` 时保持像素层。可用 `subjectBox` 限制范围，必须视觉检查选中的是目标商品。
 
-`assets` 是 ID 到素材记录的映射：`status=ready`、path、sha256、width、height、mode、alpha、provenance、attempts。生成记录应含每次 prompt、工具输出路径、检查结果；最多两次。`job.py start_attempt()` 可由调度 Python 调用，不会自行生成图片。
+`assets` 是 ID 到素材记录的映射：`status=ready`、path、sha256、width、height、mode、alpha、provenance、attempts。生成记录含每次 prompt、工具输出路径、检查结果；最多两次。通过 `job.py start-attempt` 登记并强制上限。
 
-`qa.editSmartObject` 指定实际编辑的 SO。`qa.views` 是 `{name,hide:[稳定ID...]}` 列表。遮挡关系另记 `occlusion`，限制记 `limitations`，人工视觉结论记 `acceptance`。
+`qa` 字段：
+- `qa.editSmartObject`：指定实际缩放还原与进入 PSB 编辑测试的 SO。
+- `qa.views`：`{name,hide:[稳定ID...]}` 列表，用于隐藏图层后的补全核查。
+- `qa.replaceSmartObjects`：需要整块替换测试的商品 SO 列表（必须有外部蒙版），默认导出至 `qa/replaced-targets.png`（可用 `qa.replacementOutput` 自定义相对 `.png` 路径）。测试在 PSB 中隐藏原内容并加入不透明蓝色填充，检查内部与 `qa.replacementProbePoints` 采样点均变蓝后导出预览再还原。
+- `qa.alphaProofs`：`"auto"`（对本次导出的全部透明资产）或相对路径列表，自动在深底 `[32,40,50]` 和浅底 `[244,244,244]` 下生成 `qa/alpha-<stem>-dark/light.png`。
+- `qa.isolateEditChecks`：`[{target, changedBox?, unchangedBoxes?, color?}]` 列表，编辑 `target` 前后自动导出 `qa/isolate-<target>-before/after.png`，供 `job.py compare-diff` 验证修改隔离性。
 
-`qa.replaceSmartObjects` 列出需要整块替换测试的商品 SO，必须有外部蒙版。测试在 PSB 中隐藏原内容并加入不透明蓝色填充，检查可见颜色后保存、导出父文档，再删除测试填充并恢复原可见性。可用 `qa.replacementProbePoints` 指定画布中的无遮挡商品内部坐标；这些点必须实际变蓝。原前景辅助素材核心像素与替换预览比较应不变。
+遮挡关系另记 `occlusion`，限制记 `limitations`，人工视觉结论记 `acceptance`。
 
-阶段输出包含 schemaVersion、jobId、sourceHash、stage、status、completed、checks、outputs、layers、error。`layers` 记录 Photoshop 真实类型、父组、边界、文字、SO 源尺寸和链接属性。运行器在最终保存之后对每个输出计算 SHA-256；Python 合并时独立复算，缺少执行时哈希的现代阶段不得封存。输出文件缺失、源图变更、类型冲突都不能验收为完成。
+阶段输出包含 schemaVersion、jobId、sourceHash、stage、status、completed、checks、outputs、layers、error。`layers` 记录 Photoshop 真实类型、父组、边界、文字、SO 源尺寸和链接属性。运行器在最终保存之后对每个输出计算 SHA-256；Python 合并时独立复算，缺少执行时哈希的现代阶段不得封存。
+
+## CLI 命令一览
+
+```powershell
+python <skill>/scripts/job.py init <img1> [img2...] --output <dir>
+python <skill>/scripts/job.py inspect <image.png>
+python <skill>/scripts/job.py validate <case>/job.json
+python <skill>/scripts/job.py start-attempt <case>/job.json <asset_id> --prompt "<prompt>"
+python <skill>/scripts/job.py fit-transform <w> <h> <l> <t> <r> <b>
+python <skill>/scripts/job.py prepare <case>/job.json [--resume <recovery.psd>]
+python <skill>/scripts/job.py emit <case>/job.json [--output <run.psjs>]
+python <skill>/scripts/job.py emit-batch <case1>/job.json <case2>/job.json [--output <batch.psjs>]
+python <skill>/scripts/job.py emit-probe --mode capability --output-dir <dir> [--source <img.png>]
+python <skill>/scripts/job.py emit-probe --mode subjects --source <img.png> --boxes <boxes.json> --output-dir <dir>
+python <skill>/scripts/job.py merge <case>/job.json <result.json>
+python <skill>/scripts/job.py compare <original.png> <composite.png> <protected-original.png>
+python <skill>/scripts/job.py compare-diff <before.png> <after.png> --changed-box l,t,r,b --unchanged-box l,t,r,b
+python <skill>/scripts/job.py set-status <case>/job.json accepted|partial|failed [--note "..."]
+```
 
 最小声明片段（其他字段由 init 生成）：
 
@@ -37,16 +63,12 @@
 {
   "elements": [
     {"id":"background","kind":"smartObject","asset":"clean"},
-    {"id":"copy.title","kind":"text","text":"Editable title","font":"Arial-BoldMT","fontSize":40,"bbox":[50,40,450,90],"color":[255,255,255]}
+    {"id":"copy.title","kind":"text","text":"Editable title","font":"Arial-BoldMT","fontSize":40,"align":"left","fitMode":"proportional","bbox":[50,40,450,90],"color":[255,255,255]}
   ],
-  "qa":{"editSmartObject":"background","views":[{"name":"no-copy","hide":["copy.title"]}]}
+  "qa":{"editSmartObject":"background","alphaProofs":"auto","views":[{"name":"no-copy","hide":["copy.title"]}]}
 }
 ```
 
-`prepare` 选择新版本目录并为恢复文件登记哈希；`emit` 将任务复制为 `stages/job-frozen*.json`，运行器只读取这个快照。结果记录快照哈希和元素/素材规格哈希，旧规格结果不能把新规格标记完成。合并保留旧阶段历史。二者分开，便于先检查冻结任务再操作 Photoshop。单个任务写入串行执行，不允许两个脚本同时修改同一个 job/PSD。
+`prepare` 选择新版本目录并为恢复文件登记哈希；`emit` / `emit-batch` 将任务复制为 `stages/job-frozen*.json`，运行器只读取冻结快照。`merge` 验证快照证据与输出哈希，并为每个 PSD/恢复 PSD 写 `.psd.job.json` 收据（含可复用已完成 SO 及其导出素材）。
 
-`merge` 验证完整阶段的快照证据、输出文件哈希，并为每个 PSD/恢复 PSD 写 `.psd.job.json` 收据（jobId、sourceHash、specHash、sha256）。恢复前必须先合并产生检查点的失败/完成阶段；缺收据、规格不同或文件改变则拒绝恢复。旧原型结果若没有冻结证据，只能保留为历史观察，不能标为当前完整阶段。
-
-收据同时列出已完成的智能对象及其导出素材。只有自身及全部祖先均具备稳定名的 SO 才列为可复用；pending 祖先中的 SO 会随整个未完成子树重建。恢复时，`prepare` 校验并复制已封装 PSB 内部的保护区导出，登记 `resumeArtifacts`；执行器再次校验这些副本。尚未完成封装的对象正常重建。未指定 `--resume` 时先清除旧恢复字段，再验证新的全量规格。
-
-UXP 运行器包含无外部依赖的 SHA-256 字节实现。源图、素材和恢复文件在执行前再次核对；Python 测试将该实现与 hashlib 的 UTF-8、二进制及填充边界样本逐个比较。
+UXP 运行器内置零拷贝分块 SHA-256 实现（不复制整文件缓冲，避免大体积 PSD 内存翻倍）与 UXP 文件 URL 编码（兼容中文、空格及特殊字符路径）。

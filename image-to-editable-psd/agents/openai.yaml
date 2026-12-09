@@ -1,6 +1,6 @@
 interface:
   display_name: "图片转可编辑 PSD"
-  short_description: "把商品图与海报重建为原生文字、矢量和独立智能对象"
-  default_prompt: "使用 $image-to-editable-psd 将这些图片重建为可编辑 PSD，保留可见商品原像素，并验证保存重开及隐藏图层后的补全效果。"
+  short_description: "把商品图、海报与拼图重建为原生文字、矢量和独立智能对象"
+  default_prompt: "使用 $image-to-editable-psd 将这些图片重建为可编辑 PSD，保留可见商品原像素，并验证保存重开、独立替换及隐藏图层后的补全效果。"
 policy:
   allow_implicit_invocation: true

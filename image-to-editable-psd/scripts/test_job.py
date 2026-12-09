@@ -332,3 +332,199 @@ removePartialTree(parent);
 if(JSON.stringify([...live])!=='[99]')throw Error('Escaped partial descendants or unrelated deletion');
 '''
     subprocess.run([node],input=script,text=True,capture_output=True,check=True)
+
+
+def test_to_file_url_encodes_windows_unicode_spaces_and_special_chars():
+    node=shutil.which('node')
+    if not node:pytest.skip('Node required to verify UXP file URL encoding')
+    source=(Path(__file__).parent.parent/'photoshop/executor.psjs').read_text(encoding='utf-8')
+    start=source.index('function toFileUrl(')
+    helper=source[start:source.index('\nasync function ',start)]
+    script=helper+r'''
+const cases=[
+ ['C:\\Users\\测试 路径\\主图 #1 (100%).png','file:/C:/Users/%E6%B5%8B%E8%AF%95%20%E8%B7%AF%E5%BE%84/%E4%B8%BB%E5%9B%BE%20%231%20(100%25).png'],
+ ['/Users/demo/my file #2.png','file:///Users/demo/my%20file%20%232.png'],
+ ['file:/C:/already/encoded.png','file:/C:/already/encoded.png']
+];
+for(const [inp,exp] of cases){
+ const got=toFileUrl(inp);
+ if(got!==exp)throw Error('Mismatch for '+inp+': '+got+' !== '+exp);
+}
+'''
+    subprocess.run([node],input=script,text=True,capture_output=True,check=True)
+
+
+def test_zero_copy_sha256_handles_subarray_offset_and_large_payload():
+    node=shutil.which('node')
+    if not node:pytest.skip('Node required to verify zero-copy sha256')
+    source=(Path(__file__).parent.parent/'photoshop/sha256.js').read_text(encoding='utf-8')
+    payload=bytes((i*31+7)%256 for i in range(131072+129))
+    sliced=payload[13:-17]
+    b64=base64.b64encode(payload).decode('ascii')
+    code=source+f'''
+const raw=Buffer.from("{b64}","base64");
+const sub=new Uint8Array(raw.buffer,raw.byteOffset+13,raw.byteLength-30);
+process.stdout.write(JSON.stringify([sha256Bytes(raw),sha256Bytes(sub)]));
+'''
+    run=subprocess.run([node],input=code,text=True,capture_output=True,check=True)
+    assert json.loads(run.stdout)==[hashlib.sha256(payload).hexdigest(),hashlib.sha256(sliced).hexdigest()]
+
+
+def test_validate_rejects_cross_psb_scope_dependency_and_pixel_asset(tmp_path):
+    _,data=sample(tmp_path)
+    data['elements']=[
+        {'id':'composite','kind':'smartObject','children':[{'id':'inner.helper','kind':'smartObject'}]},
+        {'id':'outside','kind':'smartObject','mask':{'subject':'inner.helper'}}
+    ]
+    with pytest.raises(job.JobError,match='visible in scope'):
+        job.validate(data)
+    # Same-composite internal dependency before encapsulation is allowed.
+    data['elements']=[
+        {'id':'composite','kind':'smartObject','children':[
+            {'id':'inner.helper','kind':'smartObject'},
+            {'id':'inner.masked','kind':'smartObject','mask':{'subject':'inner.helper'}}
+        ]}
+    ]
+    assert job.validate(data)
+    # Pixel layer cannot place an asset.
+    asset=tmp_path/'a.png';Image.new('RGBA',(10,10),(1,2,3,255)).save(asset)
+    data['assets']={'a':{'status':'ready','path':str(asset),'sha256':job.sha256(asset),'width':10,'height':10}}
+    data['elements']=[{'id':'p','kind':'pixel','asset':'a'}]
+    with pytest.raises(job.JobError,match='pixel layer cannot place asset'):
+        job.validate(data)
+    # Explicit null mask does not crash validation.
+    data['elements']=[{'id':'ok','kind':'smartObject','mask':None,'outerMask':None}]
+    assert job.validate(data)
+
+
+def test_validate_text_typography_and_native_ops(tmp_path):
+    _,data=sample(tmp_path)
+    data['elements']=[
+        {'id':'t1','kind':'text','text':'Hello','font':'Arial-BoldMT','bbox':[0,0,20,10],'color':[0,0,0],'align':'center','fitMode':'proportional','tracking':20,'dropShadow':{'color':[0,0,0],'opacity':30,'angle':120,'distance':4,'blur':6}},
+        {'id':'caf','kind':'smartObject','nativeOp':'contentAwareFill','fillMask':{'regions':[{'type':'rect','box':[1,1,10,10]}]}},
+        {'id':'patch','kind':'smartObject','nativeOp':'sourcePatch','crop':[0,0,10,10],'offset':[5,-3],'sourceElement':'caf'}
+    ]
+    data['qa']={'alphaProofs':'auto','replacementOutput':'qa/custom-replaced.png','isolateEditChecks':[{'target':'patch','changedBox':[5,0,15,10],'unchangedBoxes':[[20,0,30,10]]}]}
+    assert job.validate(data)
+    # Invalid align rejected
+    bad=copy.deepcopy(data);bad['elements'][0]['align']='justify'
+    with pytest.raises(job.JobError,match='align'):
+        job.validate(bad)
+    # Invalid fitMode rejected
+    bad=copy.deepcopy(data);bad['elements'][0]['fitMode']='warp'
+    with pytest.raises(job.JobError,match='fitMode'):
+        job.validate(bad)
+    # contentAwareFill missing fillMask rejected
+    bad=copy.deepcopy(data);del bad['elements'][1]['fillMask']
+    with pytest.raises(job.JobError,match='fillMask'):
+        job.validate(bad)
+    # sourcePatch missing offset rejected
+    bad=copy.deepcopy(data);del bad['elements'][2]['offset']
+    with pytest.raises(job.JobError,match='crop and offset'):
+        job.validate(bad)
+
+
+def test_cli_start_attempt_fit_transform_compare_diff_and_set_status(tmp_path):
+    path,data=sample(tmp_path)
+    cli=lambda *args: subprocess.run([sys.executable,str(Path(job.__file__)),*args],capture_output=True,text=True)
+    # start-attempt enforces retry cap of 2
+    assert cli('start-attempt',str(path),'bg','--prompt','p1').returncode==0
+    assert cli('start-attempt',str(path),'bg','--prompt','p2').returncode==0
+    third=cli('start-attempt',str(path),'bg','--prompt','p3')
+    assert third.returncode!=0 and 'retry budget' in third.stderr
+    # fit-transform CLI
+    ft=cli('fit-transform','100','50','10','20','210','120')
+    assert ft.returncode==0 and json.loads(ft.stdout)['transform']==[2.0,0,0,2.0,10.0,20.0]
+    # compare-diff verifies isolated change
+    before=tmp_path/'before.png';after=tmp_path/'after.png'
+    img1=Image.new('RGB',(40,40),(10,20,30));img1.save(before)
+    img2=img1.copy()
+    for y in range(2,10):
+        for x in range(2,10):
+            img2.putpixel((x,y),(200,50,60))
+    img2.save(after)
+    diff_ok=cli('compare-diff',str(before),str(after),'--changed-box','0,0,12,12','--unchanged-box','20,20,38,38')
+    assert diff_ok.returncode==0 and json.loads(diff_ok.stdout)['passed'] is True
+    diff_fail=cli('compare-diff',str(before),str(after),'--changed-box','20,20,38,38','--unchanged-box','0,0,12,12')
+    assert diff_fail.returncode==0 and json.loads(diff_fail.stdout)['passed'] is False
+    # set-status accepted blocked before complete assembly, allowed after
+    denied=cli('set-status',str(path),'accepted')
+    assert denied.returncode!=0 and 'completed assembly' in denied.stderr
+    assert cli('set-status',str(path),'partial','--note','pending review').returncode==0
+    assert job.read_json(path)['status']=='partial'
+    # Add completed stage and accept
+    data=job.read_json(path)
+    psd=tmp_path/'out.psd';psd.write_bytes(b'8BPS')
+    stage={'schemaVersion':1,'jobId':data['jobId'],'sourceHash':data['source']['sha256'],'stage':'assembly','status':'complete','outputs':[{'path':str(psd),'sha256':job.sha256(psd)}]}
+    stage.update(frozen(data,tmp_path))
+    job.apply_stage_result(data,stage);job.write_json(path,data)
+    ok=cli('set-status',str(path),'accepted','--note','all checks green')
+    assert ok.returncode==0 and job.read_json(path)['status']=='accepted'
+
+
+def test_emit_batch_and_emit_probe_generate_valid_js_scripts(tmp_path):
+    node=shutil.which('node')
+    src1=tmp_path/'img1.png';src2=tmp_path/'img2.png'
+    Image.new('RGB',(40,30),(10,20,30)).save(src1)
+    Image.new('RGB',(50,40),(40,50,60)).save(src2)
+    j1=job.initialize(src1,tmp_path/'batch/case1')
+    j2=job.initialize(src2,tmp_path/'batch/case2')
+    batch=job.emit_batch([j1,j2])
+    assert Path(batch['script']).is_file() and len(batch['jobs'])==2
+    assert '"batch": true' in Path(batch['script']).read_text(encoding='utf-8')
+    cap=job.emit_probe('capability',tmp_path/'probes/cap',source=src1)
+    assert Path(cap['script']).is_file() and cap['fonts'].endswith('fonts.json')
+    boxes=tmp_path/'boxes.json';job.write_json(boxes,[{'id':'obj1','box':[0,0,20,20]}])
+    subj=job.emit_probe('subjects',tmp_path/'probes/subj',source=src1,boxes_path=boxes)
+    assert Path(subj['script']).is_file()
+    if node:
+        for script_file in [batch['script'],cap['script'],subj['script']]:
+            # Wrap top-level await in async IIFE for Node --check compatibility (UXP scripts allow top-level await).
+            wrapped='(async()=>{\n'+Path(script_file).read_text(encoding='utf-8')+'\n})();'
+            tmp_js=tmp_path/(Path(script_file).stem+'.check.js')
+            tmp_js.write_text(wrapped,encoding='utf-8')
+            subprocess.run([node,'--check',str(tmp_js)],check=True)
+
+
+def test_executor_proportional_fit_text_and_safe_font_behavior():
+    node=shutil.which('node')
+    if not node:pytest.skip('Node required to verify executor JS helpers')
+    source=(Path(__file__).parent.parent/'photoshop/executor.psjs').read_text(encoding='utf-8')
+    font_start=source.index('function resolveSafeFont(')
+    font_fn=source[font_start:source.index('\nfunction removePartialTree(',font_start)]
+    fit_start=source.index('async function fitText(')
+    fit_fn=source[fit_start:source.index('\n async function nativeContentAwareFill(',fit_start)]
+    script=font_fn+'\n'+fit_fn+r'''
+const constants={AnchorPosition:{TOPLEFT:'TL'}};
+const app={fonts:[{postScriptName:'CustomFont-Regular'}]};
+if(resolveSafeFont()!=='CustomFont-Regular')throw Error('Expected fallback to first installed font');
+app.fonts.push({postScriptName:'Arial-BoldMT'});
+if(resolveSafeFont()!=='Arial-BoldMT')throw Error('Expected preferred safe font');
+
+let cur=[0,0,100,50];
+const bounds=()=>cur;
+const select=async()=>{};
+const layer={
+ async scale(sx,sy){
+  if(Math.abs(sx-sy)>1e-6)layer.stretched=true;
+  cur=[cur[0],cur[1],cur[0]+(cur[2]-cur[0])*sx/100,cur[1]+(cur[3]-cur[1])*sy/100];
+ },
+ async translate(dx,dy){cur=[cur[0]+dx,cur[1]+dy,cur[2]+dx,cur[3]+dy];}
+};
+(async()=>{
+ // Proportional center alignment inside a 400x100 box (aspect 2:1 -> fits 200x100 centered at x=[100..300])
+ await fitText(layer,[0,0,400,100],'proportional','center');
+ if(layer.stretched)throw Error('Proportional fitText must not distort aspect ratio');
+ if(Math.abs(cur[0]-100)>1e-6||Math.abs(cur[2]-300)>1e-6||Math.abs(cur[1]-0)>1e-6||Math.abs(cur[3]-100)>1e-6){
+  throw Error('Unexpected proportional center bounds: '+JSON.stringify(cur));
+ }
+ // Stretch mode fills both axes
+ cur=[0,0,100,50];layer.stretched=false;
+ await fitText(layer,[10,20,410,120],'stretch','left');
+ if(!layer.stretched)throw Error('Stretch mode should scale axes independently');
+ if(Math.abs(cur[0]-10)>1e-6||Math.abs(cur[2]-410)>1e-6||Math.abs(cur[3]-120)>1e-6){
+  throw Error('Unexpected stretch bounds: '+JSON.stringify(cur));
+ }
+})();
+'''
+    subprocess.run([node],input=script,text=True,capture_output=True,check=True)

@@ -37,3 +37,11 @@
 专项测试 33 passed；整仓 103 passed、36 subtests passed（12.65秒）。skill-creator 格式校验、独立 SHA-256 对照和 Node 模块语法检查通过。
 
 输入、PSD、透明素材与逐图报告保存在工作区 output/image-to-editable-psd/，不提交至技能仓库。最终索引为 delivery-index.json；技术证据为 evidence/final-technical-audit.json，可靠性为 evidence/reliability-final.json，独立复测为 evidence/layering-skill-retest-20261117-v03.*。
+
+## 2026-12-09 优化与回归记录
+
+- **执行器与哈希优化**：`sha256.js` 改写为零拷贝分块实现；`executor.psjs` 补齐 `toFileUrl()` 路径段 URL 编码、修复 `autoSubject` 双重 SO 包装及复合 SO `opacity`/`visible` 时序、消除 `Arial-BoldMT` 与 `replaced-cushions.png` 硬编码。
+- **排版与原生原语升级**：文字默认切为 `fitMode: "proportional"` 等比拟合（支持 `align`、`tracking`、`dropShadow`，保留显式 `stretch`），改字还原不再二次缩放；新增声明式 `nativeOp: "contentAwareFill"` / `"sourcePatch"`、`qa.alphaProofs`、`qa.isolateEditChecks` 与多任务批处理执行。
+- **探测与 CLI 补全**：新增 `photoshop/probe.psjs` 与 `job.py` 子命令 `emit-probe`（能力验证 + `fonts.json` + 粗框 `autoCutout`）、`emit-batch`、`start-attempt`、`fit-transform`、`compare-diff`、`set-status`；`validate()` 补齐跨 PSB 作用域依赖与 `pixel+asset` 拦截。
+- **触发机制实测（Windows Photoshop 2027）**：直接向 `Photoshop.exe` 传 `.psjs` 命令行参数不会静默执行，COM `Photoshop.Application` 易挂起；仍通过 File > Scripts > Browse 运行，并用 `emit-batch` 减少界面交互次数。
+- **自动检查结果**：`image-to-editable-psd` 专项测试 40 passed（含 Node JS 语法与行为合约测试）；整仓 125 passed、54 subtests passed。新增 Photoshop 原语（`contentAwareFill`、`sourcePatch`、`probe.psjs`、`alphaProofs`、`isolateEditChecks`、`emit-batch`）尚待在 Photoshop UI 中执行实机端到端回归。

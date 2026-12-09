@@ -1,0 +1,139 @@
+// Standalone Photoshop UXP probe script. Emit with scripts/job.py emit-probe.
+// Supports mode="capability" (Photoshop version, installed fonts, minimal editability smoke test)
+// and mode="subjects" (coarse-box native autoCutout mask previews).
+const CONFIG=__CONFIG__;
+const {app,action,constants}=require('photoshop');
+const fs=require('uxp').storage.localFileSystem;
+__HASH_IMPLEMENTATION__
+function toFileUrl(p){
+ const s=String(p);if(/^file:/i.test(s))return s;
+ const n=s.replace(/\\/g,'/');
+ const encoded=n.split('/').map((seg,i)=>i===0&&/^[a-zA-Z]:$/.test(seg)?seg:encodeURIComponent(seg)).join('/');
+ return n.startsWith('/')?'file://'+encoded:'file:/'+encoded;
+}
+async function fileHash(path){const entry=await fs.getEntryWithUrl(toFileUrl(path));return sha256Bytes(new Uint8Array(await entry.read({format:require('uxp').storage.formats.binary})));}
+const px=v=>({_unit:'pixelsUnit',_value:v});
+const rgb=c=>({_obj:'RGBColor',red:c[0],grain:c[1],blue:c[2]});
+const flat=ls=>ls.flatMap(l=>[l,...(l.kind==='group'?flat(l.layers):[])]);
+async function bp(d){const r=(await action.batchPlay([Object.assign({_options:{dialogOptions:'dontDisplay'}},d)],{}))[0];if(r&&r._obj==='error')throw Error(JSON.stringify(r));return r;}
+async function select(l){await bp({_obj:'select',_target:[{_ref:'layer',_id:l.id},{_ref:'document',_id:l.document.id}],makeVisible:false});}
+async function descriptor(l){return bp({_obj:'get',_target:[{_ref:'layer',_id:l.id},{_ref:'document',_id:l.document.id}]});}
+async function file(path,overwrite=false){const n=path.replace(/\\/g,'/');const at=n.lastIndexOf('/');return(await fs.getEntryWithUrl(toFileUrl(n.slice(0,at)))).createFile(n.slice(at+1),{overwrite});}
+function resolveSafeFont(){
+ for(const cand of ['Arial-BoldMT','ArialMT','Helvetica','SegoeUI','MicrosoftYaHei']){const f=app.fonts.find(x=>x.postScriptName===cand);if(f)return f.postScriptName;}
+ if(app.fonts.length)return app.fonts[0].postScriptName;
+ throw Error('No available fonts in Photoshop');
+}
+const result={schemaVersion:1,mode:CONFIG.mode,photoshopVersion:app.version||null,status:'running',checks:[],outputs:[],error:null};
+async function runCapability(){
+ const fonts=app.fonts.map(f=>({name:f.name,family:f.family,style:f.style,postScriptName:f.postScriptName}));
+ const fontsFile=await file(CONFIG.fontsPath,true);
+ await fontsFile.write(JSON.stringify({photoshopVersion:app.version||null,count:fonts.length,fonts},null,2));
+ result.fontCount=fonts.length;
+ result.fontsPath=fontsFile.nativePath;
+ result.outputs.push({path:fontsFile.nativePath,role:'fonts'});
+ let doc=null;
+ try{
+  if(CONFIG.sourcePath){
+   const openIds=app.documents.map(d=>d.id);
+   const src=await app.open(await fs.getEntryWithUrl(toFileUrl(CONFIG.sourcePath)));
+   doc=await src.duplicate('CapabilityProbe-'+Date.now());
+   if(!openIds.includes(src.id))await src.close(constants.SaveOptions.DONOTSAVECHANGES);
+  }else{
+   doc=await app.documents.add({width:400,height:300,resolution:72,mode:constants.NewDocumentMode.RGB,fill:constants.DocumentFill.WHITE,name:'CapabilityProbe-'+Date.now()});
+  }
+  const bg=doc.layers[doc.layers.length-1];
+  const base=await bg.duplicate();base.allLocked=false;bg.delete();
+  base.name='[probe.base] Base';
+  await select(base);await bp({_obj:'newPlacedLayer'});
+  const soLayer=doc.activeLayers[0];soLayer.name='[probe.so] EmbeddedSO';
+  await bp({_obj:'make',_target:[{_ref:'contentLayer'}],using:{_obj:'contentLayer',type:{_obj:'solidColorLayer',color:rgb([40,120,200])},shape:{_obj:'rectangle',left:px(20),top:px(20),right:px(140),bottom:px(100)}}});
+  const shapeLayer=doc.activeLayers[0];shapeLayer.name='[probe.shape] Shape';
+  const safeFont=resolveSafeFont();
+  const color=new app.SolidColor();color.rgb.red=20;color.rgb.green=20;color.rgb.blue=20;
+  const textLayer=await doc.createTextLayer({contents:'PROBE TEXT',fontName:safeFont,fontSize:24,textColor:color,name:'[probe.text] Text'});
+  textLayer.name='[probe.text] Text';
+  textLayer.textItem.contents='EDITED';
+  if(textLayer.textItem.contents!=='EDITED')throw Error('Native text edit failed');
+  textLayer.textItem.contents='PROBE TEXT';
+  result.checks.push({check:'native-text-create-edit-restore',font:safeFont,status:'passed'});
+  let inner=null;
+  try{
+   await select(soLayer);await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;
+   const mark=await inner.createTextLayer({contents:'SO',fontName:safeFont,fontSize:18});mark.name='__probe-so-mark';
+   await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);inner=null;
+   await select(soLayer);await bp({_obj:'placedLayerEditContents'});inner=app.activeDocument;
+   if(!flat(inner.layers).find(x=>x.name==='__probe-so-mark'))throw Error('SO edit did not persist');
+   for(const x of flat(inner.layers))if(x.name==='__probe-so-mark')x.delete();
+   await inner.save();await inner.close(constants.SaveOptions.DONOTSAVECHANGES);inner=null;
+  }finally{if(inner)await inner.close(constants.SaveOptions.DONOTSAVECHANGES);}
+  await bp({_obj:'select',_target:[{_ref:'document',_id:doc.id}]});
+  result.checks.push({check:'smart-object-edit-save-reopen-restore',status:'passed'});
+  const psdFile=await file(CONFIG.capabilityPsdPath,true);
+  await doc.saveAs.psd(psdFile,{embedColorProfile:true,maximizeCompatibility:true});
+  result.outputs.push({path:psdFile.nativePath,role:'capability-psd'});
+  await doc.close(constants.SaveOptions.DONOTSAVECHANGES);doc=null;
+  doc=await app.open(psdFile);
+  const layers=flat(doc.layers);
+  const t=layers.find(l=>l.name.startsWith('[probe.text]'));
+  const s=layers.find(l=>l.name.startsWith('[probe.shape]'));
+  const o=layers.find(l=>l.name.startsWith('[probe.so]'));
+  if(!t||t.kind!=='text'||t.textItem.contents!=='PROBE TEXT')throw Error('Reopened text verification failed');
+  if(!s||s.kind!=='solidColor')throw Error('Reopened shape verification failed');
+  if(!o||o.kind!=='smartObject')throw Error('Reopened smartObject verification failed');
+  const od=await descriptor(o);
+  if(od.smartObject&&od.smartObject.linked)throw Error('Expected embedded smartObject');
+  result.checks.push({check:'psd-save-close-reopen-native-types',status:'passed'});
+ }finally{if(doc)await doc.close(constants.SaveOptions.DONOTSAVECHANGES);}
+}
+async function runSubjects(){
+ const openIds=app.documents.map(d=>d.id);
+ const source=await app.open(await fs.getEntryWithUrl(toFileUrl(CONFIG.sourcePath)));
+ result.probes=[];
+ try{
+  for(const item of CONFIG.boxes){
+   let cropDoc=await source.duplicate('SubjectProbe-'+item.id);
+   try{
+    const b=item.box;
+    await bp({_obj:'select',_target:[{_ref:'document',_id:cropDoc.id}]});
+    await bp({_obj:'crop',to:{_obj:'rectangle',left:px(b[0]),top:px(b[1]),right:px(b[2]),bottom:px(b[3])},delete:true});
+    const orig=cropDoc.layers[cropDoc.layers.length-1];
+    const copy=await orig.duplicate();copy.allLocked=false;orig.delete();
+    await select(copy);
+    await bp({_obj:'autoCutout',sampleAllLayers:false});
+    if(!cropDoc.selection.bounds)throw Error('Subject selection empty for '+item.id);
+    const sb=cropDoc.selection.bounds;
+    const relBounds=[sb.left,sb.top,sb.right,sb.bottom];
+    await bp({_obj:'make',new:{_class:'channel'},at:{_ref:'channel',_enum:'channel',_value:'mask'},using:{_enum:'userMaskEnabled',_value:'revealSelection'}});
+    await cropDoc.selection.deselect();
+    await bp({_obj:'select',_target:[{_ref:'channel',_enum:'channel',_value:'RGB'}]});
+    const safeId=item.id.replace(/[^a-zA-Z0-9_.-]/g,'_');
+    const cutoutPath=CONFIG.outputDir.replace(/\\/g,'/')+'/'+safeId+'-cutout.png';
+    const cutoutFile=await file(cutoutPath,true);
+    await cropDoc.saveAs.png(cutoutFile,{compression:6},true);
+    result.outputs.push({path:cutoutFile.nativePath,role:'probe-cutout'});
+    await bp({_obj:'make',_target:[{_ref:'contentLayer'}],using:{_obj:'contentLayer',type:{_obj:'solidColorLayer',color:rgb([180,36,64])}}});
+    const matte=cropDoc.activeLayers[0];await matte.move(copy,constants.ElementPlacement.PLACEAFTER);
+    const previewPath=CONFIG.outputDir.replace(/\\/g,'/')+'/'+safeId+'-preview.png';
+    const previewFile=await file(previewPath,true);
+    await cropDoc.saveAs.png(previewFile,{compression:6},true);
+    result.outputs.push({path:previewFile.nativePath,role:'probe-preview'});
+    result.probes.push({id:item.id,box:b,selectionBoundsInCrop:relBounds,selectionBoundsInSource:[b[0]+relBounds[0],b[1]+relBounds[1],b[0]+relBounds[2],b[1]+relBounds[3]],cutout:cutoutFile.nativePath,preview:previewFile.nativePath,status:'ok'});
+   }catch(err){
+    result.probes.push({id:item.id,box:item.box,status:'failed',error:String(err)});
+   }finally{await cropDoc.close(constants.SaveOptions.DONOTSAVECHANGES);}
+  }
+ }finally{if(!openIds.includes(source.id))await source.close(constants.SaveOptions.DONOTSAVECHANGES);}
+}
+try{
+ if(CONFIG.mode==='capability')await runCapability();
+ else if(CONFIG.mode==='subjects')await runSubjects();
+ else throw Error('Unsupported probe mode: '+CONFIG.mode);
+ result.status='complete';
+}catch(e){
+ result.status='failed';result.error=String(e);result.stack=e.stack;
+}finally{
+ try{for(const output of result.outputs)output.sha256=await fileHash(output.path);}
+ catch(err){result.status='failed';result.error=(result.error||'')+' Output hash failed: '+String(err);}
+ await(await file(CONFIG.resultPath,true)).write(JSON.stringify(result,null,2));
+}

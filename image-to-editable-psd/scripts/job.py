@@ -174,6 +174,8 @@ def validate(data, verify_files=True):
                 raise JobError('executor supports only axis-aligned transforms')
         if element.get('asset') and element['asset'] not in data['assets']:
             raise JobError(f'unknown asset: {element["asset"]}')
+        if element['kind']=='pixel' and element.get('asset'):
+            raise JobError(f'pixel layer cannot place asset; use smartObject: {eid}')
         if element.get('export'):
             export=Path(element['export'])
             if export.is_absolute() or '..' in export.parts or export.suffix.lower()!='.png':
@@ -182,9 +184,45 @@ def validate(data, verify_files=True):
             raise JobError(f'group cannot be clipped; use vectorMask: {eid}')
         if element.get('outerMask') and (element['kind']!='smartObject' or not element.get('children')):
             raise JobError(f'outerMask requires smartObject children: {eid}')
-        for mask in [element.get('mask', {}),element.get('outerMask', {})]:
+        for mask in [element.get('mask') or {},element.get('outerMask') or {},element.get('fillMask') or {}]:
+            if not isinstance(mask,dict):
+                raise JobError(f'invalid mask specification: {eid}')
             if mask.get('regions') and mask['regions'][0].get('mode') in {'subtract','intersect'} and not (mask.get('subject') or mask.get('all')):
                 raise JobError(f'first mask operation requires an initial selection: {eid}')
+        if element['kind']=='text':
+            align=element.get('align',element.get('justification'))
+            if align is not None and align not in {'left','center','right'}:
+                raise JobError(f'unsupported text align: {eid}')
+            fit_mode=element.get('fitMode')
+            if fit_mode is not None and fit_mode not in {'proportional','stretch'}:
+                raise JobError(f'unsupported text fitMode: {eid}')
+            if 'tracking' in element:
+                _numbers([element['tracking']],1)
+            if element.get('dropShadow') is not None:
+                ds=element['dropShadow']
+                if not isinstance(ds,dict):
+                    raise JobError(f'invalid dropShadow: {eid}')
+                if 'color' in ds:_numbers(ds['color'],3)
+                for k in ('opacity','angle','distance','blur','spread'):
+                    if k in ds:_numbers([ds[k]],1)
+        if element.get('nativeOp') is not None:
+            op=element['nativeOp']
+            if op not in {'contentAwareFill','sourcePatch'}:
+                raise JobError(f'unsupported nativeOp: {eid}')
+            if element['kind'] not in {'smartObject','pixel'} or element.get('asset') or element.get('children'):
+                raise JobError(f'nativeOp requires pixel/smartObject without asset or children: {eid}')
+            if op=='contentAwareFill':
+                fm=element.get('fillMask')
+                if not isinstance(fm,dict) or not (fm.get('all') or fm.get('subject') or fm.get('regions')):
+                    raise JobError(f'contentAwareFill requires fillMask: {eid}')
+            elif op=='sourcePatch':
+                if 'crop' not in element or 'offset' not in element:
+                    raise JobError(f'sourcePatch requires crop and offset: {eid}')
+                _numbers(element['crop'],4)
+                l,t,r,b=element['crop']
+                if r<=l or b<=t:
+                    raise JobError(f'empty sourcePatch crop: {eid}')
+                _numbers(element['offset'],2)
         if element.get('vectorMask'):
             vector=element['vectorMask']
             if vector.get('points'):
@@ -202,19 +240,48 @@ def validate(data, verify_files=True):
                 raise JobError(f'empty path: {eid}')
             if geometry!='path' and 'bbox' not in element:
                 raise JobError(f'missing bbox: {eid}')
-    for element in walk_elements(data['elements']):
-        for dependency in dependencies(element):
-            if dependency and dependency not in ids:
-                raise JobError(f'unknown element dependency: {dependency}')
-    seen=set()
     parents={e['id']:parent for e,parent in elements_with_parents(data['elements'])}
-    for element,parent in elements_with_parents(data['elements']):
-        for dependency in dependencies(element):
-            if dependency and dependency not in seen:
-                raise JobError(f'dependency must be built first: {dependency}')
-        if element.get('clipTo') and parents[element['clipTo']]!=parent:
-            raise JobError(f'clipping base must have same parent: {element["id"]}')
-        seen.add(element['id'])
+    visible_seen=set()
+    def check_scope(elements,parent=None):
+        for element in elements:
+            eid=element['id']
+            for dependency in dependencies(element):
+                if dependency and dependency not in visible_seen:
+                    if dependency in ids:
+                        raise JobError(f'dependency must be built first (and visible in scope): {dependency}')
+                    raise JobError(f'unknown element dependency: {dependency}')
+            if element.get('clipTo') and parents[element['clipTo']]!=parent:
+                raise JobError(f'clipping base must have same parent: {eid}')
+            if element.get('kind')=='smartObject' and element.get('children'):
+                snapshot=set(visible_seen)
+                check_scope(element['children'],eid)
+                visible_seen.clear()
+                visible_seen.update(snapshot)
+                visible_seen.add(eid)
+            else:
+                visible_seen.add(eid)
+                if element.get('children'):
+                    check_scope(element['children'],eid)
+    check_scope(data['elements'])
+    qa=data.get('qa') or {}
+    if qa:
+        if not isinstance(qa,dict):
+            raise JobError('invalid qa block')
+        if qa.get('replacementOutput'):
+            rep=Path(qa['replacementOutput'])
+            if rep.is_absolute() or '..' in rep.parts or rep.suffix.lower()!='.png':
+                raise JobError('qa.replacementOutput must be a relative PNG path')
+        if qa.get('alphaProofs') is not None:
+            ap=qa['alphaProofs']
+            if ap!='auto' and (not isinstance(ap,list) or any(not isinstance(p,str) or '..' in Path(p).parts for p in ap)):
+                raise JobError('qa.alphaProofs must be "auto" or a list of relative paths')
+        for item in qa.get('isolateEditChecks') or []:
+            if not isinstance(item,dict) or item.get('target') not in ids:
+                raise JobError(f'invalid isolateEditChecks target: {item}')
+            if item.get('changedBox') is not None:
+                _numbers(item['changedBox'],4)
+            for box in item.get('unchangedBoxes') or []:
+                _numbers(box,4)
     for asset in data['assets'].values():
         if len(asset.get('attempts',[]))>2:
             raise JobError('generated asset retry budget exceeded')
@@ -226,7 +293,11 @@ def validate(data, verify_files=True):
 
 
 def dependencies(element):
-    return [element.get('clipTo')]+[element.get(key,{}).get(field) for key in ['mask','outerMask'] for field in ['subject','intersectSubject']]
+    deps=[element.get('clipTo')]+[(element.get(key) or {}).get(field) for key in ['mask','outerMask','fillMask'] for field in ['subject','intersectSubject']]
+    src_el=element.get('sourceElement')
+    if src_el and src_el!='reference.original':
+        deps.append(src_el)
+    return deps
 
 
 def walk_elements(elements, visible_only=False):
@@ -401,6 +472,67 @@ def compare_pixels(original, rendered, mask):
             'maxChannelDifference': int(delta.max()), 'meanAbsoluteDifference': float(delta.mean())}
 
 
+def compare_diff(before, after, changed_boxes=None, unchanged_boxes=None, threshold=0):
+    """Read-only pixel diff between two same-size RGB images for isolation/edit checks."""
+    with Image.open(before) as im: a = np.asarray(im.convert('RGB'), dtype=np.int16)
+    with Image.open(after) as im: b = np.asarray(im.convert('RGB'), dtype=np.int16)
+    if a.shape != b.shape:
+        raise JobError('QA diff dimensions disagree')
+    h, w = a.shape[:2]
+    diff = np.abs(a - b).max(axis=2)
+    def region_stats(box):
+        _numbers(box, 4)
+        l, t, r, bot = [int(round(v)) for v in box]
+        l, t = max(0, l), max(0, t)
+        r, bot = min(w, r), min(h, bot)
+        if r <= l or bot <= t:
+            raise JobError(f'empty diff region: {box}')
+        sub = diff[t:bot, l:r]
+        return {'box': [l, t, r, bot], 'pixels': int(sub.size),
+                'differentPixels': int((sub > threshold).sum()),
+                'maxChannelDifference': int(sub.max())}
+    changed = [region_stats(box) for box in (changed_boxes or [])]
+    unchanged = [region_stats(box) for box in (unchanged_boxes or [])]
+    passed = all(r['differentPixels'] > 0 for r in changed) and all(r['differentPixels'] == 0 for r in unchanged)
+    return {'totalPixels': int(diff.size), 'differentPixels': int((diff > threshold).sum()),
+            'maxChannelDifference': int(diff.max()), 'threshold': int(threshold),
+            'changedBoxes': changed, 'unchangedBoxes': unchanged, 'passed': passed}
+
+
+def set_job_status(job_path, status, note=None):
+    if status not in {'accepted', 'partial', 'failed'}:
+        raise JobError(f'unsupported delivery status: {status}')
+    path = Path(job_path).resolve(); data = read_json(path); validate(data)
+    if status == 'accepted':
+        completed_stages = [name for name, rec in data.get('stages', {}).items() if name != 'inspect' and rec.get('status') == 'complete']
+        if not completed_stages:
+            raise JobError('cannot mark accepted without a completed assembly stage')
+        reconciliation = data.get('layerReconciliation') or {}
+        bad = {k: v for k, v in reconciliation.items() if v.get('status') != 'present'}
+        if bad:
+            raise JobError(f'cannot mark accepted with unreconciled layers: {list(bad)}')
+    data['status'] = status
+    if note is not None:
+        acceptance = data.setdefault('acceptance', {})
+        if isinstance(acceptance, dict):
+            acceptance['status'] = status
+            acceptance['note'] = note
+    write_json(path, data)
+    return {'job': str(path), 'status': status}
+
+
+def _parse_box(text):
+    parts = [float(x.strip()) for x in text.split(',')]
+    _numbers(parts, 4)
+    return parts
+
+
+def _render_template(template_name, config):
+    template = Path(__file__).parent.parent/'photoshop'/template_name
+    code = template.read_text(encoding='utf-8').replace('__CONFIG__', json.dumps(config, ensure_ascii=False))
+    return code.replace('__HASH_IMPLEMENTATION__', (template.parent/'sha256.js').read_text(encoding='utf-8'))
+
+
 def emit_runner(job_path, output=None):
     job_path = Path(job_path).resolve(); data = read_json(job_path); validate(data)
     root = Path(data['outputDirectory']); stages = root/'stages'; stages.mkdir(exist_ok=True)
@@ -410,12 +542,93 @@ def emit_runner(job_path, output=None):
     output = Path(output).resolve() if output else next_version(stages/'run.psjs')
     if output.exists():
         raise JobError('runner destination already exists')
-    template = Path(__file__).parent.parent/'photoshop'/'executor.psjs'
     config = {'jobPath': snapshot.as_posix(), 'resultPath': result_path.as_posix(), 'jobHash': sha256(snapshot),'specHash':plan_hash(data)}
-    code=template.read_text(encoding='utf-8').replace('__CONFIG__', json.dumps(config))
-    code=code.replace('__HASH_IMPLEMENTATION__',(template.parent/'sha256.js').read_text(encoding='utf-8'))
-    output.write_text(code, encoding='utf-8')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(_render_template('executor.psjs', config), encoding='utf-8')
     return {'script': str(output), 'result': str(result_path)}
+
+
+def emit_batch(job_paths, output=None):
+    if not job_paths:
+        raise JobError('emit-batch requires at least one job.json')
+    resolved = [Path(p).resolve() for p in job_paths]
+    if len(set(resolved)) != len(resolved):
+        raise JobError('duplicate job path in batch')
+    entries = []
+    roots = []
+    for jp in resolved:
+        data = read_json(jp); validate(data)
+        root = Path(data['outputDirectory']); stages = root/'stages'; stages.mkdir(exist_ok=True)
+        roots.append(root)
+        snapshot = next_version(stages/'job-frozen.json')
+        write_json(snapshot, data)
+        result_path = stages/('result-'+snapshot.stem+'.json')
+        entries.append({'job': str(jp), 'jobPath': snapshot.as_posix(), 'resultPath': result_path.as_posix(),
+                        'jobHash': sha256(snapshot), 'specHash': plan_hash(data), 'closeOnComplete': True})
+    base_dir = Path(output).resolve().parent if output else (roots[0].parent/'stages' if len(roots) > 1 else roots[0]/'stages')
+    base_dir.mkdir(parents=True, exist_ok=True)
+    script_path = Path(output).resolve() if output else next_version(base_dir/'batch-run.psjs')
+    if script_path.exists():
+        raise JobError('batch runner destination already exists')
+    summary_path = next_version(base_dir/(script_path.stem+'-summary.json'))
+    config = {'batch': True, 'summaryPath': summary_path.as_posix(),
+              'jobs': [{k: v for k, v in e.items() if k != 'job'} for e in entries]}
+    script_path.write_text(_render_template('executor.psjs', config), encoding='utf-8')
+    return {'script': str(script_path), 'summary': str(summary_path),
+            'jobs': [{'job': e['job'], 'result': e['resultPath']} for e in entries]}
+
+
+def emit_probe(mode, output_dir, source=None, boxes_path=None, script_output=None):
+    if mode not in {'capability', 'subjects'}:
+        raise JobError(f'unsupported probe mode: {mode}')
+    out_dir = Path(output_dir).resolve(); out_dir.mkdir(parents=True, exist_ok=True)
+    if script_output:
+        script_path = Path(script_output).resolve()
+        if script_path.exists():
+            raise JobError('probe script destination already exists')
+    else:
+        script_path = next_version(out_dir/f'probe-{mode}.psjs')
+    if mode == 'capability':
+        result_path = next_version(out_dir/'capability.json')
+        fonts_path = out_dir/'fonts.json'
+        cap_psd = next_version(out_dir/'capability-probe.psd')
+        config = {'mode': 'capability', 'resultPath': result_path.as_posix(),
+                  'fontsPath': fonts_path.as_posix(), 'capabilityPsdPath': cap_psd.as_posix()}
+        if source:
+            src = Path(source).resolve()
+            if not src.is_file():
+                raise JobError(f'probe source missing: {src}')
+            config['sourcePath'] = src.as_posix()
+    else:
+        if not source or not boxes_path:
+            raise JobError('subjects probe requires --source and --boxes')
+        src = Path(source).resolve()
+        if not src.is_file():
+            raise JobError(f'probe source missing: {src}')
+        boxes = read_json(boxes_path)
+        if not isinstance(boxes, list) or not boxes:
+            raise JobError('boxes JSON must be a non-empty list of {id, box}')
+        validated_boxes = []
+        seen_ids = set()
+        for item in boxes:
+            if not isinstance(item, dict) or not item.get('id') or 'box' not in item:
+                raise JobError(f'invalid probe box entry: {item}')
+            bid = str(item['id'])
+            if bid in seen_ids:
+                raise JobError(f'duplicate probe box id: {bid}')
+            seen_ids.add(bid)
+            _numbers(item['box'], 4)
+            l, t, r, b = item['box']
+            if r <= l or b <= t:
+                raise JobError(f'empty probe box: {bid}')
+            validated_boxes.append({'id': bid, 'box': [l, t, r, b]})
+        result_path = next_version(out_dir/'subjects-probe.json')
+        config = {'mode': 'subjects', 'sourcePath': src.as_posix(), 'outputDir': out_dir.as_posix(),
+                  'boxes': validated_boxes, 'resultPath': result_path.as_posix()}
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(_render_template('probe.psjs', config), encoding='utf-8')
+    return {'mode': mode, 'script': str(script_path), 'result': str(result_path),
+            **({'fonts': str(out_dir/'fonts.json')} if mode == 'capability' else {})}
 
 
 def main():
@@ -425,16 +638,30 @@ def main():
     p=subs.add_parser('inspect'); p.add_argument('image')
     p=subs.add_parser('validate'); p.add_argument('job')
     p=subs.add_parser('emit'); p.add_argument('job'); p.add_argument('--output')
+    p=subs.add_parser('emit-batch'); p.add_argument('jobs', nargs='+'); p.add_argument('--output')
+    p=subs.add_parser('emit-probe'); p.add_argument('--mode', choices=['capability', 'subjects'], required=True); p.add_argument('--output-dir', required=True); p.add_argument('--source'); p.add_argument('--boxes'); p.add_argument('--output')
     p=subs.add_parser('prepare'); p.add_argument('job'); p.add_argument('--resume')
     p=subs.add_parser('merge'); p.add_argument('job'); p.add_argument('result')
     p=subs.add_parser('compare'); p.add_argument('original'); p.add_argument('rendered'); p.add_argument('mask')
+    p=subs.add_parser('compare-diff'); p.add_argument('before'); p.add_argument('after'); p.add_argument('--changed-box', action='append', default=[]); p.add_argument('--unchanged-box', action='append', default=[]); p.add_argument('--threshold', type=int, default=0)
+    p=subs.add_parser('start-attempt'); p.add_argument('job'); p.add_argument('asset_id'); p.add_argument('--prompt', required=True)
+    p=subs.add_parser('fit-transform'); p.add_argument('width', type=float); p.add_argument('height', type=float); p.add_argument('left', type=float); p.add_argument('top', type=float); p.add_argument('right', type=float); p.add_argument('bottom', type=float)
+    p=subs.add_parser('set-status'); p.add_argument('job'); p.add_argument('status', choices=['accepted', 'partial', 'failed']); p.add_argument('--note')
     args=parser.parse_args()
     if args.command=='init': result={'jobs':[str(initialize(s,Path(args.output)/Path(s).stem)) for s in args.inputs]}
     elif args.command=='inspect': result=inspect_image(args.image)
     elif args.command=='validate': result={'valid':validate(read_json(args.job))}
     elif args.command=='emit': result=emit_runner(args.job,args.output)
+    elif args.command=='emit-batch': result=emit_batch(args.jobs,args.output)
+    elif args.command=='emit-probe': result=emit_probe(args.mode,args.output_dir,args.source,args.boxes,args.output)
     elif args.command=='prepare': result=prepare_run(args.job,args.resume)
     elif args.command=='compare': result=compare_pixels(args.original,args.rendered,args.mask)
+    elif args.command=='compare-diff': result=compare_diff(args.before,args.after,[_parse_box(b) for b in args.changed_box],[_parse_box(b) for b in args.unchanged_box],args.threshold)
+    elif args.command=='start-attempt':
+        job_path=Path(args.job).resolve(); data=read_json(job_path); validate(data)
+        attempt=start_attempt(data,args.asset_id,args.prompt); write_json(job_path,data); result={'assetId':args.asset_id,'attempt':attempt}
+    elif args.command=='fit-transform': result={'transform':fit_transform((args.width,args.height),[args.left,args.top,args.right,args.bottom])}
+    elif args.command=='set-status': result=set_job_status(args.job,args.status,args.note)
     else:
         data=read_json(args.job); stage=read_json(args.result)
         # Photoshop seals outputs at execution time; the host independently verifies them.

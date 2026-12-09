@@ -4,7 +4,7 @@ Codex Skill集合。
 
 ## Skill 路由
 
-- [image-to-editable-psd](image-to-editable-psd/SKILL.md)：将 PNG/JPG 商品图、海报或拼图重建为原生文字、矢量形状、独立嵌入式智能对象和补全背景；使用本地 Photoshop Beta，按任务清单恢复并验证编辑、重开、像素保护与遮挡关系。
+- [image-to-editable-psd](image-to-editable-psd/SKILL.md)：将 PNG/JPG 商品图、海报或拼图重建为原生文字、矢量形状、独立嵌入式智能对象和补全背景；使用本地 Photoshop UXP 脚本（支持环境/字体/主体探测、原生修补、多图批处理与中断恢复）验证编辑、重开、像素保护与遮挡关系。
 - [ecom-img](ecom-img/SKILL.md)：用需求表与登记的产品实拍，规划／编写提示词、生成 Amazon、TEMU 或乐天（Rakuten）成套商品图片，或恢复已有调用。仅规划不调用生图、不初始化、不创建或修改生产状态；事实不完整的提示词是草案。
 - [init-2560px-images](init-2560px-images/SKILL.md)：用户明确调用时，使用预处理脚本从 JPG/JPEG/PNG 原图建立 2560px 副本与清单。它保持显式调用；ecom-img 缺清单时不得自动补建或读取原图。
 - [codex-imagegen](codex-imagegen/SKILL.md)：任何非 Codex 的 Harness/Model 在需要生成或编辑位图且用户未指定其他工具时，默认调用本机 Codex CLI 的内置 `image_gen`。Codex 自身禁止使用本 Skill。
