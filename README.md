@@ -1,6 +1,35 @@
 # SKILLS
 
-Codex Skill集合。
+## 首次安装 ecom-img
+
+把下面这句话发给 Codex。
+
+```text
+请按 https://github.com/ExpertSneeker/SKILLS 的 README 首次安装并验证 ecom-img。
+```
+
+### 给 Codex 的安装说明
+
+收到首次安装请求后，直接完成以下步骤。只安装电商商品图工作流及其依赖，保留用户已有的配置和文件。已有安装只检查，不执行更新。
+
+1. **获取仓库。** 检查 Git 和 GitHub 访问权限，缺少 Git 时先安装。将 `https://github.com/ExpertSneeker/SKILLS.git` 的默认分支克隆到用户可写的固定目录，例如 `~/SKILLS`。已有同源仓库时直接复用。若目标目录另有用途，另选空目录。安装后保留仓库，目录链接依赖它。
+2. **准备环境。** 检查 Python 和 pip，缺少时按系统环境补齐。推荐 Python 3.10+，用同一解释器检查 Pillow 及当前脚本的其他依赖。缺包时优先在用户级或独立环境安装，例如 `python -m pip install Pillow`。记录解释器路径。默认生图需要 Codex 的自定义子代理和内置 ImageGen 能力。第三方生图服务按需配置。
+3. **安装 Skill。** 读取当前版本的 [ecom-img](ecom-img/SKILL.md) 和 [init-2560px-images](init-2560px-images/SKILL.md)。在 `~/.agents/skills/` 下分别建立指向仓库同名目录的链接。Windows 使用目录联接（Junction），macOS 和 Linux 使用符号链接。无需把整个仓库放进 Skill 目录。
+4. **安装子代理。** 从 [agents/codex/](agents/codex/) 选取商品图工作流使用的角色（当前为 `product_image_*.toml`），逐个链接到 `$CODEX_HOME/agents/`，未设置 `CODEX_HOME` 时使用 `~/.codex/agents/`。文件链接不可用时仅复制所需文件。角色、模型与推理强度以本次安装版本的 TOML 为准，保留其他角色和全局设置。
+5. **验证并报告。** 核对两个入口的 `SKILL.md`、角色文件及其来源。在仓库根目录执行下方离线检查，`python` 替换为实际解释器。汇报安装目录、提交号、已安装组件和检查结果。若当前会话看不到新组件，标注待验证，提示用户开启新会话检查，必要时重启 Codex。
+
+```sh
+python -B -X utf8 -c "from PIL import Image, ImageOps; print(Image.Resampling.LANCZOS)"
+python -B -X utf8 init-2560px-images/scripts/prepare_product_photos.py --help
+```
+
+遇到同名入口，指向正确或内容一致就复用。若指向其他目录或内容不同，保留原文件并报告冲突。安装验证期间不读取商品素材、不初始化图片、不调用生图服务。
+
+### 安装后开始使用
+
+在商品目录打开新会话。首次处理原始实拍时，先发送 `使用 $init-2560px-images 初始化当前商品的实拍图。` 已有有效清单可跳过。随后可发送 `使用 $ecom-img，按当前目录的需求表规划 TEMU 主副图，暂不生图。` 平台按实际需求替换。
+
+配置说明见 Codex 官方文档中的 [Skills](https://developers.openai.com/codex/skills/) 和 [Subagents](https://developers.openai.com/codex/subagents/)。
 
 ## Skill 路由
 
@@ -11,7 +40,11 @@ Codex Skill集合。
 
 ecom-img 的生成模式需具备需求表、真实尺寸、有效清单及适用的颜色、平台、视觉与工具合同。三版分别直出交付，不验图、不选 FINAL；来源与文件完整性仍须确认。TODO 仅作历史决策与未决事项记录，不作为运行指令。
 
-## Skill 安装位置
+## 其他 Skill 与手动安装
+
+下面的示例面向需要手动配置多个 Skill 的用户。单独安装 `ecom-img` 时，完成上面的首次安装步骤即可。
+
+### Skill 安装位置
 
 四个 Skill 分别链接到 `~/.agents/skills/ecom-img`、`~/.agents/skills/init-2560px-images`、`~/.agents/skills/codex-imagegen` 和 `~/.agents/skills/human-realism-repair`，目标是本仓库对应目录；不再在 `~/.codex/skills` 中建立这些入口。`codex-imagegen` 还需要暴露给 Claude Code 与 Gemini/Antigravity，按 [codex-imagegen/references/installation.md](codex-imagegen/references/installation.md) 建立额外链接。
 
@@ -27,17 +60,11 @@ New-Item -ItemType Junction -Path (Join-Path $skillRoot 'human-realism-repair') 
 
 macOS / Linux 对应建立 `~/.agents/skills/<Skill 名称>` 到仓库同名目录的软链接。迁移旧安装时，将 `.codex/skills` 中这些旧链接移出加载目录；不要删除其指向的 Skill 源文件。
 
-## 自定义 SubAgent
+### 自定义 SubAgent
 
-定义统一维护在 [agents/codex/](agents/codex/)，通过 `~/.codex/agents` 加载，可供不同商品任务和人物修复使用：
+角色定义及默认模型见 [agents/codex/](agents/codex/) 下的 TOML 文件。只安装商品图工作流时，按上文逐个安装所需角色。
 
-| Agent | 模型 | 推理强度 |
-| --- | --- | --- |
-| `product_image_creator` | `gpt-5.6-luna` | `max` |
-| `product_image_inspector` | `gpt-5.6-luna` | `max` |
-| `human_image_repairer` | `gpt-6.1-terra` | `medium` |
-
-克隆仓库后，在仓库根目录执行以下命令安装。若目标 `agents` 目录已存在，先备份并合并其中的定义，再移开原目录；以下命令不会覆盖现有目录。
+如需加载仓库的**全部角色**，且个人 `agents` 目录尚不存在，可在仓库根目录执行下方对应命令。已有目录时保留其内容，逐个添加需要的角色。
 
 Windows PowerShell 使用目录联接（Junction），无需管理员权限：
 
@@ -56,11 +83,11 @@ mkdir -p "$codex_root"
 if [ ! -e "$codex_root/agents" ] && [ ! -L "$codex_root/agents" ]; then
   ln -s "$PWD/agents/codex" "$codex_root/agents"
 else
-  printf '%s\n' 'agents 已存在，请先备份、合并并移开原目录。' >&2
+  printf '%s\n' 'agents 已存在，请保留原目录，按需逐个安装角色。' >&2
 fi
 ```
 
-安装后开启新的 Codex 会话加载角色。后续直接编辑仓库中的 TOML；通过个人目录修改也会写入同一份文件。整个个人 `agents` 目录均指向此仓库，新增定义也会保存在这里；仓库移动或删除后需要重建链接。分发时提交 TOML 源文件，接收者在本机创建链接。
+链接整个 `agents` 目录后，通过个人目录创建或编辑角色也会改变本地仓库。移动仓库后需重建链接。
 
 ## 维护
 
