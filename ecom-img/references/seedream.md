@@ -14,7 +14,7 @@ python <ecom-img-skill-dir>\scripts\seedream5_pro.py --prompt-file <absolute-utf
 ```
 
 - `0` 图是文生图，`1` 图是图生图，`2-10` 图是有序多图；`--input` 角色顺序必须与提示词中的图 N 一致。
-- 保持当前任务根目录为工作目录；有效 direct 图保存到该目录的 `./output/seedream5-pro-direct`。`--output` 使用该目录下目标 PNG 的绝对路径，脚本在同目录原子写入 `_records/<stem>.call.json`。
+- 保持当前任务根目录为工作目录；有效 direct 图保存到该目录的 `W/seedream5-pro-direct`。`--output` 使用该目录下目标 PNG 的绝对路径，脚本在同目录原子写入 `_records/<stem>.call.json`。
 
 ## 输入与产品真实性
 
@@ -26,14 +26,14 @@ python <ecom-img-skill-dir>\scripts\seedream5_pro.py --prompt-file <absolute-utf
 ## 任务清单与调用
 
 - 每次执行前列出固定任务清单：图号、`direct01`/`direct02`/`direct03`、提示词文件、输入角色、输出路径与尺寸。
-- 按生成模块派发的每个单版生成 Subagent 只执行一次脚本调用；脚本内部符合条件的网络重试仍属于这一次业务调用。每项继续使用唯一输出路径和 `_records/<stem>.call.json` 原子记录。
-- 脚本成功返回后，按生成模块完成非视觉文件确认并标记 `SAVED`。
+- 执行者按当前冻结包的 `prompt_file`、`output`、`resolution` 与 `inputs` 顺序执行一次指定脚本；脚本内部符合条件的网络重试仍属于这一次业务调用。每项继续使用唯一输出路径和 `_records/<stem>.call.json` 原子记录。
+- 脚本成功后返回 `attempt/state=completed/source/inputs`，主 Agent 使用 `receipt` 核对同名调用记录的状态、提示词哈希、输入、尺寸档位、目标和输出哈希。生成图的视觉判断由独立验收者负责。
 
 ## 恢复与记录
 
 - 每个 direct 的 `attempt_count` 是累计 POST 次数，包含脚本内部自动重试，最多为 2；所有恢复和技术替补沿用同一输出路径及 `_records/<stem>.call.json`，不得删除记录或更换路径重置计数。只有脚本识别为官方建议重试的结构化 `429`/`500` 才在同一次脚本调用内自动重试一次。
 - 其他明确失败只有在记录为 `failed`、`retry_eligible=true`、`attempt_count=1` 且修正后的请求指纹发生变化时，才允许由全新技术替补执行剩余一次 POST；已达到 2 次时不得追加生成。文件确认失败也须先检查记录，不因缺图或损坏直接重做；除验收驳回外，图片内容不得触发重新生成。官方未标注不扣费错误，不预设白名单。
-- 验收驳回时，把该图和 `_records/<stem>.call.json` 一起移入 `./output/seedream5-pro-direct/驳回/`，分别命名为 `原文件名-驳回-r{n}.png` 和 `原文件名-驳回-r{n}.call.json`，记录不删除。验收重生是新的一次业务调用，使用原输出路径和新记录，原记录的 POST 计数不转移；每个 direct 的验收重生次数按生成模块封顶。
+- 验收驳回时，把该图和 `_records/<stem>.call.json` 一起移入 `W/seedream5-pro-direct/驳回/`，分别命名为 `原文件名-驳回-r{n}.png` 和 `原文件名-驳回-r{n}.call.json`，记录不删除。验收重生是新的一次业务调用，使用原输出路径和新记录，原记录的 POST 计数不转移；每个 direct 的验收重生次数按生成模块封顶。
 - 未知超时、断连或截断的 `unresolved`，以及中断后遗留、结果未明的 `calling`，均保留待核实状态并按生成模块暂停当前图号，不重新 POST，不标记整套完成。
 - `download_pending` 只恢复剩余 GET 下载机会，累计最多 2 次 GET（含首次），不重新 POST；URL 仅 24 小时有效，完成后立即下载。下载机会耗尽或无法恢复时记录最终技术失败，不以新生成替代下载恢复。
 - 记录包含提交、生成完成及耗时、下载时序、HTTP/错误码、输出尺寸/字节/SHA256。`ARK_API_KEY` 先从进程环境读取，再读取 Windows Machine；密钥、Authorization 和 Base64 不得落盘。

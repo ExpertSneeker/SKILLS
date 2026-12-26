@@ -10,7 +10,9 @@ Codex Skill集合。
 - [codex-imagegen](codex-imagegen/SKILL.md)：任何非 Codex 的 Harness/Model 在需要生成或编辑位图且用户未指定其他工具时，默认调用本机 Codex CLI 的内置 `image_gen`。Codex 自身禁止使用本 Skill。
 - [human-realism-repair](human-realism-repair/SKILL.md)：仅用 Codex 内置 `image_gen` 处理 AI 人物图：按具体的长相描述重新生成头部（脸与发型），修复清楚可见的肢体结构错误，其余画面保持不变。每张图冻结三版不同的提示词，由三个全新 `human_image_repairer` 各生成一版；主 Agent 保存到原图同目录下的 `人物修复` 并逐版验图。
 
-ecom-img 的生成模式需具备需求表、真实尺寸、有效清单及适用的颜色、平台、视觉与工具合同。三版直出后由独立验收 Agent 按透视、形状与完整、尺寸、结构四项看图，不合格的驳回并调整提示词重生（每版最多两次）；不选 FINAL；来源与文件完整性仍须确认。TODO 仅作历史决策与未决事项记录，不作为运行指令。
+ecom-img 以买家要解决的问题组织整套图片。先按表头、图号与关联参考确认件数、颜色、画法和可见证据，再按图生成。验收涵盖透视、形状与完整、相对尺寸、结构和用途证据，并可指定文案、标注、颜色或适配专项。默认三版，每版最多两次验收重生、一次技术替补。工作区隔离，结果不明时不重复提交。详见[运行手册](ecom-img/references/runtime.md)与[验收规则](ecom-img/references/generation-workflow.md)。TODO 仅保留历史决策和未决事项。
+
+本地脚本需要 Python 3.10+ 与 Pillow。运行 `python -X utf8 -m unittest discover -s ecom-img/scripts` 做离线回归，`python -X utf8 ecom-img/scripts/stress_ecom.py --figures 72 --mode hybrid --faults` 做 216 版合成回执与故障恢复压力测试。测试使用临时目录，不调用生成服务。工作区断点可以在压缩或中断后恢复进度，不能清除宿主的会话历史。
 
 ## Skill 安装位置
 
@@ -35,8 +37,10 @@ macOS / Linux 对应建立 `~/.agents/skills/<Skill 名称>` 到仓库同名目�
 
 | Agent | 模型 | 推理强度 |
 | --- | --- | --- |
+| `product_image_planner`（复杂方案按需一次） | `gpt-6.3-astra` | `low` |
 | `product_image_creator` | `gpt-6-luna` | `medium` |
 | `product_image_inspector` | `gpt-6.1-terra` | `medium` |
+| `product_image_cataloger`（大批量替代 inspector，分组暂存） | `gpt-6.1-terra` | `medium` |
 | `product_image_reviewer` | `gpt-6.1-terra` | `high` |
 | `human_image_repairer` | `gpt-6.1-terra` | `medium` |
 

@@ -1,4 +1,4 @@
 interface:
   display_name: "ecom-img"
-  short_description: "按唯一平台规范规划并生成商品图片"
-  default_prompt: "使用 $ecom-img 根据当前产品文件夹的需求表和实拍素材，先确定唯一平台，再规划并生成该平台支持的商品图片。"
+  short_description: "读懂参考图，规划整套美术方向与构图，用真实场景讲清购买理由"
+  default_prompt: "使用 $ecom-img 根据需求表和登记实拍，确认平台及每张图的购买问题，规划整套视觉和各版构图，再生成并验收商品图。"

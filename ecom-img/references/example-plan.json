@@ -1,0 +1,25 @@
+{
+  "platform": "rakuten", "tool": "imagegen", "product": "桌面胶带座",
+  "brief": "需求表.xlsx", "language": "日语", "unit": "cm",
+  "motivation": "一只手按着包装，另一只手怎样取下一段胶带？",
+  "visual": "从打包时忙碌的双手出发，保留工作台上清楚的动作与短促利落的排字。",
+  "requested": ["Sheet1!D15"],
+  "facts": "单只桌面胶带座，卷芯在后，切口在前。",
+  "dimensions": "长16、宽6、高8 cm",
+  "defaults": {
+    "ratio": "1:1", "kind": "副图",
+    "colors": [{"zone": "胶带座外壳", "hex": "#0E100B", "source": "用户确认"}]
+  },
+  "figures": [{
+    "id": "09", "name": "取胶带", "frame": "detail",
+    "covers": ["Sheet1!D15"],
+    "question": "怎样顺手取下这段胶带？",
+    "refs": [{"cell": "Sheet1!B15", "intent": "说明胶带如何在前端切下", "form": "看清胶带与切口的接触点和牵拉方向"}],
+    "transfer": "保留胶带跨过切口的动作关系，按本品实拍选择机位。",
+    "reading": "顺着拉出的胶带看清它在哪里被切断。",
+    "proof": "胶带从卷芯拉至前端，跨过切口后向下绷紧，露出两者接触处。",
+    "goal": "清楚展示取胶带时的动作。",
+    "copy": ["テープを引き出し、手前に引き下げます。"],
+    "checks": ["copy"]
+  }]
+}
